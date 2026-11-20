@@ -1,0 +1,94 @@
+import type { NextFunction, Request, Response } from 'express';
+import type { UserRole } from '../src/shared/types.ts';
+
+export interface RequestActor {
+  uid: string;
+  name: string;
+  email: string;
+  role: UserRole;
+  orgId: string;
+}
+
+export interface AuthedRequest extends Request {
+  actor?: RequestActor;
+}
+
+const VALID_ROLES: UserRole[] = [
+  'super_admin',
+  'emergency_commander',
+  'logistics_manager',
+  'warehouse_operator',
+  'field_responder',
+  'analyst',
+  'citizen_reporter',
+];
+
+export const PERMISSIONS: Record<string, UserRole[]> = {
+  'incident:create': ['super_admin', 'emergency_commander', 'logistics_manager', 'field_responder', 'citizen_reporter'],
+  'incident:manage': ['super_admin', 'emergency_commander', 'logistics_manager', 'field_responder'],
+  'incident:verify': ['super_admin', 'emergency_commander'],
+  'incident:escalate': ['super_admin', 'emergency_commander'],
+  'incident:close': ['super_admin', 'emergency_commander'],
+  'risk:assess': ['super_admin', 'emergency_commander', 'logistics_manager', 'analyst'],
+  'relief:create': ['super_admin', 'emergency_commander', 'logistics_manager', 'field_responder', 'citizen_reporter'],
+  'relief:prioritize': ['super_admin', 'emergency_commander', 'logistics_manager'],
+  'relief:override': ['super_admin', 'emergency_commander'],
+  'warehouse:manage': ['super_admin', 'emergency_commander', 'logistics_manager'],
+  'inventory:move': ['super_admin', 'emergency_commander', 'logistics_manager', 'warehouse_operator'],
+  'allocation:recommend': ['super_admin', 'emergency_commander', 'logistics_manager'],
+  'allocation:approve': ['super_admin', 'emergency_commander'],
+  'dispatch:create': ['super_admin', 'emergency_commander', 'logistics_manager'],
+  'dispatch:update': ['super_admin', 'emergency_commander', 'logistics_manager', 'warehouse_operator', 'field_responder'],
+  'ai:run': ['super_admin', 'emergency_commander', 'logistics_manager', 'analyst', 'field_responder'],
+  'admin:reset_demo': ['super_admin', 'emergency_commander'],
+};
+
+export function attachActor(req: AuthedRequest, _res: Response, next: NextFunction) {
+  const rawRole = String(req.header('x-resqflow-role') || 'emergency_commander') as UserRole;
+  const role: UserRole = VALID_ROLES.includes(rawRole) ? rawRole : 'emergency_commander';
+  req.actor = {
+    uid: String(req.header('x-resqflow-uid') || 'cmd-local-01').slice(0, 128),
+    name: String(req.header('x-resqflow-name') || 'Command Operator').slice(0, 120),
+    email: String(req.header('x-resqflow-email') || 'operator@resqflow.local').slice(0, 254),
+    role,
+    orgId: String(req.header('x-resqflow-org') || 'org-central-cmd').slice(0, 128),
+  };
+  next();
+}
+
+export function requirePermission(permission: keyof typeof PERMISSIONS) {
+  return (req: AuthedRequest, res: Response, next: NextFunction) => {
+    const actor = req.actor;
+    if (!actor) {
+      return res.status(401).json({ error: 'Authentication context missing.' });
+    }
+    const allowed = PERMISSIONS[permission] || [];
+    if (!allowed.includes(actor.role)) {
+      return res.status(403).json({
+        error: `Forbidden: Role '${actor.role}' is not authorized for '${permission}'.`,
+        requiredRoles: allowed,
+      });
+    }
+    next();
+  };
+}
+
+// Simple sliding-window in-memory rate limiter for API protection
+const rateHits = new Map<string, { count: number; resetAt: number }>();
+
+export function rateLimit(maxPerMinute = 240) {
+  return (req: Request, res: Response, next: NextFunction) => {
+    const key = req.ip || 'local';
+    const now = Date.now();
+    const entry = rateHits.get(key);
+    if (!entry || now > entry.resetAt) {
+      rateHits.set(key, { count: 1, resetAt: now + 60_000 });
+      return next();
+    }
+    entry.count += 1;
+    if (entry.count > maxPerMinute) {
+      return res.status(429).json({ error: 'Rate limit exceeded. Please retry shortly.' });
+    }
+    next();
+  };
+}

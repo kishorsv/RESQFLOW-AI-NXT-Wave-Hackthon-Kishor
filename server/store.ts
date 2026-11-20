@@ -1,0 +1,935 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { v4 as uuidv4 } from 'uuid';
+import type {
+  Allocation,
+  AppNotification,
+  AuditLog,
+  DataMode,
+  Dispatch,
+  Incident,
+  IntegrationHealth,
+  InventoryStock,
+  Organization,
+  PredictionRecord,
+  ReliefRequest,
+  RiskAssessment,
+  StockMovement,
+  StructuredAIAgentOutput,
+  SystemEvent,
+  Vehicle,
+  Warehouse,
+  WeatherObservation,
+} from '../src/shared/types.ts';
+
+export interface StoreState {
+  organizations: Organization[];
+  incidents: Incident[];
+  weatherObservations: WeatherObservation[];
+  riskAssessments: RiskAssessment[];
+  predictions: PredictionRecord[];
+  reliefRequests: ReliefRequest[];
+  warehouses: Warehouse[];
+  inventory: InventoryStock[];
+  stockMovements: StockMovement[];
+  allocations: Allocation[];
+  vehicles: Vehicle[];
+  dispatches: Dispatch[];
+  notifications: AppNotification[];
+  aiTasks: StructuredAIAgentOutput[];
+  events: SystemEvent[];
+  auditLogs: AuditLog[];
+  integrations: IntegrationHealth[];
+  settings: {
+    priorityWeights: { S: number; N: number; V: number; U: number; A: number };
+    weatherFreshnessSeconds: number;
+    inventoryFreshnessSeconds: number;
+  };
+}
+
+const DATA_DIR = path.resolve(process.cwd(), 'data');
+const STORE_FILE = path.join(DATA_DIR, 'resqflow_store.json');
+
+function createDefaultOrganizations(): Organization[] {
+  const now = new Date().toISOString();
+  return [
+    {
+      id: 'org-central-cmd',
+      name: 'National Emergency Operations Center',
+      type: 'command_center',
+      region: 'Coastal & River Basin Sector',
+      contactEmail: 'ops@neoc.resqflow.org',
+      activeMembers: 42,
+      createdAt: now,
+    },
+    {
+      id: 'org-rapid-relief',
+      name: 'Rapid Relief Logistics Corps',
+      type: 'logistics',
+      region: 'Regional Corridor North',
+      contactEmail: 'dispatch@rapidrelief.org',
+      activeMembers: 28,
+      createdAt: now,
+    },
+    {
+      id: 'org-med-aid',
+      name: 'DirectMed Humanitarian Response',
+      type: 'medical',
+      region: 'Metro & Delta District',
+      contactEmail: 'triage@directmed.org',
+      activeMembers: 19,
+      createdAt: now,
+    },
+    {
+      id: 'org-civic-ngo',
+      name: 'Civic Shelter & Water Alliance',
+      type: 'ngo',
+      region: 'Southern Floodplain',
+      contactEmail: 'field@civicshelter.org',
+      activeMembers: 35,
+      createdAt: now,
+    },
+  ];
+}
+
+function createDefaultIntegrations(): IntegrationHealth[] {
+  return [
+    {
+      id: 'int-weather',
+      name: 'Open-Meteo Weather Intelligence',
+      provider: 'Open-Meteo REST API',
+      status: 'healthy',
+      lastSuccessAt: null,
+      lastError: null,
+      latencyMs: null,
+      freshnessLimitSeconds: 900,
+      notes: 'Live meteorological telemetry & rainfall triggers (keyless public API).',
+    },
+    {
+      id: 'int-routing',
+      name: 'Route Optimization Engine',
+      provider: process.env.GOOGLE_MAPS_API_KEY || process.env.VITE_GOOGLE_MAPS_API_KEY ? 'Google Routes API v2 / OSRM' : 'OSRM Public Router',
+      status: 'healthy',
+      lastSuccessAt: null,
+      lastError: null,
+      latencyMs: null,
+      freshnessLimitSeconds: 600,
+      notes: 'Multi-stop route distance, duration & road geometry calculation.',
+    },
+    {
+      id: 'int-gemini',
+      name: 'Gemini AI Orchestration Suite',
+      provider: '@google/genai Server SDK',
+      status: process.env.GEMINI_API_KEY ? 'healthy' : 'unconfigured',
+      lastSuccessAt: null,
+      lastError: process.env.GEMINI_API_KEY ? null : 'GEMINI_API_KEY not configured in runtime environment',
+      latencyMs: null,
+      freshnessLimitSeconds: 300,
+      notes: '8 structured agents, Grounding (Search & Maps), Vision, Audio, Video & Live API.',
+    },
+    {
+      id: 'int-firestore',
+      name: 'Firebase Firestore & Auth',
+      provider: 'Firebase Enterprise Firestore',
+      status: 'healthy',
+      lastSuccessAt: new Date().toISOString(),
+      lastError: null,
+      latencyMs: 18,
+      freshnessLimitSeconds: 60,
+      notes: 'Client-side Google Sign-In, Workspace OAuth token bridge & real-time Firestore sync.',
+    },
+    {
+      id: 'int-realtime',
+      name: 'RESQFLOW Real-Time Event Bus',
+      provider: 'WebSocket Event Pipeline (/ws/events)',
+      status: 'healthy',
+      lastSuccessAt: new Date().toISOString(),
+      lastError: null,
+      latencyMs: 4,
+      freshnessLimitSeconds: 30,
+      notes: 'Post-persistence event broadcast with cursor reconciliation and backoff.',
+    },
+  ];
+}
+
+export function buildDemoDataset(): Pick<
+  StoreState,
+  'incidents' | 'reliefRequests' | 'warehouses' | 'inventory' | 'stockMovements' | 'vehicles' | 'allocations' | 'dispatches' | 'riskAssessments' | 'predictions' | 'notifications'
+> {
+  const now = Date.now();
+  const ago = (mins: number) => new Date(now - mins * 60_000).toISOString();
+
+  const wh1: Warehouse = {
+    id: 'demo-wh-1',
+    name: 'Central Coastal Supply Hub (DEMO)',
+    location: 'Port Logistics Park, Sector 4, Chennai',
+    region: 'Tamil Nadu Coastal',
+    lat: 13.0827,
+    lng: 80.2707,
+    orgId: 'org-rapid-relief',
+    capacityUnits: 50000,
+    usedUnits: 31200,
+    status: 'operational',
+    contact: '+91-44-5550-0101',
+    operatingHours: '24/7 Emergency Operations',
+    accessibility: 'high',
+    lastVerified: ago(12),
+    mode: 'demo',
+    updatedAt: ago(12),
+  };
+
+  const wh2: Warehouse = {
+    id: 'demo-wh-2',
+    name: 'Inland Medical & Relief Depot (DEMO)',
+    location: 'Sriperumbudur Industrial Corridor',
+    region: 'Kancheepuram District',
+    lat: 12.9675,
+    lng: 79.9419,
+    orgId: 'org-med-aid',
+    capacityUnits: 35000,
+    usedUnits: 19400,
+    status: 'operational',
+    contact: '+91-44-5550-0144',
+    operatingHours: '24/7 Emergency Operations',
+    accessibility: 'high',
+    lastVerified: ago(25),
+    mode: 'demo',
+    updatedAt: ago(25),
+  };
+
+  const wh3: Warehouse = {
+    id: 'demo-wh-3',
+    name: 'South Basin Forward Staging (DEMO)',
+    location: 'Chengalpattu Highway Depot',
+    region: 'Chengalpattu Basin',
+    lat: 12.6921,
+    lng: 79.9765,
+    orgId: 'org-civic-ngo',
+    capacityUnits: 18000,
+    usedUnits: 8100,
+    status: 'limited',
+    contact: '+91-44-5550-0199',
+    operatingHours: '06:00–22:00 (Flood Access Caution)',
+    accessibility: 'moderate',
+    lastVerified: ago(45),
+    mode: 'demo',
+    updatedAt: ago(45),
+  };
+
+  const inventory: InventoryStock[] = [
+    {
+      id: 'demo-inv-1',
+      warehouseId: wh1.id,
+      sku: 'WTR-20L-001',
+      itemName: 'Potable Drinking Water Packs (20L)',
+      category: 'drinking_water',
+      unit: 'packs',
+      totalQty: 4200,
+      availableQty: 3600,
+      reservedQty: 600,
+      inTransitQty: 400,
+      damagedQty: 15,
+      expiredQty: 0,
+      minStock: 1000,
+      reorderThreshold: 1500,
+      version: 1,
+      mode: 'demo',
+      updatedAt: ago(10),
+    },
+    {
+      id: 'demo-inv-2',
+      warehouseId: wh1.id,
+      sku: 'FOD-RTR-002',
+      itemName: 'Ready-to-Eat High-Energy Ration Kits',
+      category: 'food',
+      unit: 'kits',
+      totalQty: 2800,
+      availableQty: 2450,
+      reservedQty: 350,
+      inTransitQty: 200,
+      damagedQty: 0,
+      expiredQty: 0,
+      minStock: 800,
+      reorderThreshold: 1200,
+      version: 1,
+      mode: 'demo',
+      updatedAt: ago(10),
+    },
+    {
+      id: 'demo-inv-3',
+      warehouseId: wh1.id,
+      sku: 'MED-TRM-003',
+      itemName: 'Emergency Trauma & First-Aid Kits',
+      category: 'medical_kits',
+      unit: 'kits',
+      totalQty: 210,
+      availableQty: 140,
+      reservedQty: 70,
+      inTransitQty: 40,
+      damagedQty: 2,
+      expiredQty: 0,
+      minStock: 200,
+      reorderThreshold: 300,
+      version: 1,
+      mode: 'demo',
+      updatedAt: ago(18),
+    },
+    {
+      id: 'demo-inv-4',
+      warehouseId: wh2.id,
+      sku: 'MED-TRM-003',
+      itemName: 'Emergency Trauma & First-Aid Kits',
+      category: 'medical_kits',
+      unit: 'kits',
+      totalQty: 950,
+      availableQty: 890,
+      reservedQty: 60,
+      inTransitQty: 0,
+      damagedQty: 0,
+      expiredQty: 0,
+      minStock: 250,
+      reorderThreshold: 400,
+      version: 1,
+      mode: 'demo',
+      updatedAt: ago(22),
+    },
+    {
+      id: 'demo-inv-5',
+      warehouseId: wh2.id,
+      sku: 'WTR-20L-001',
+      itemName: 'Potable Drinking Water Packs (20L)',
+      category: 'drinking_water',
+      unit: 'packs',
+      totalQty: 2400,
+      availableQty: 2400,
+      reservedQty: 0,
+      inTransitQty: 0,
+      damagedQty: 0,
+      expiredQty: 0,
+      minStock: 700,
+      reorderThreshold: 1100,
+      version: 1,
+      mode: 'demo',
+      updatedAt: ago(22),
+    },
+    {
+      id: 'demo-inv-6',
+      warehouseId: wh2.id,
+      sku: 'PWR-GEN-006',
+      itemName: 'Portable 5kW Relief Generators',
+      category: 'power_equipment',
+      unit: 'units',
+      totalQty: 28,
+      availableQty: 18,
+      reservedQty: 10,
+      inTransitQty: 4,
+      damagedQty: 1,
+      expiredQty: 0,
+      minStock: 15,
+      reorderThreshold: 22,
+      version: 1,
+      mode: 'demo',
+      updatedAt: ago(30),
+    },
+    {
+      id: 'demo-inv-7',
+      warehouseId: wh3.id,
+      sku: 'SHL-TNT-007',
+      itemName: 'All-Weather Family Relief Tents',
+      category: 'shelter',
+      unit: 'tents',
+      totalQty: 520,
+      availableQty: 460,
+      reservedQty: 60,
+      inTransitQty: 0,
+      damagedQty: 4,
+      expiredQty: 0,
+      minStock: 150,
+      reorderThreshold: 250,
+      version: 1,
+      mode: 'demo',
+      updatedAt: ago(40),
+    },
+    {
+      id: 'demo-inv-8',
+      warehouseId: wh3.id,
+      sku: 'HYG-KIT-008',
+      itemName: 'Sanitation & Water Purification Kits',
+      category: 'hygiene_kits',
+      unit: 'kits',
+      totalQty: 180,
+      availableQty: 95,
+      reservedQty: 85,
+      inTransitQty: 0,
+      damagedQty: 0,
+      expiredQty: 0,
+      minStock: 200,
+      reorderThreshold: 300,
+      version: 1,
+      mode: 'demo',
+      updatedAt: ago(35),
+    },
+  ];
+
+  const inc1: Incident = {
+    id: 'demo-inc-1',
+    title: 'Adyar River Basin Flash Flood — Velachery & Tambaram Lowlands',
+    description:
+      'Sustained monsoon squall triggered rapid river overflow across residential blocks in Velachery and Mudichur. Ground teams report waist-deep inundation along arterial approaches and two compromised substations.',
+    type: 'flash_flood',
+    severity: 'critical',
+    status: 'escalated',
+    lat: 12.9784,
+    lng: 80.2186,
+    address: 'Velachery Bypass & Adyar South Embankment',
+    region: 'Tamil Nadu Coastal',
+    reportedAt: ago(140),
+    source: 'Field Responder Unit R-09',
+    reporter: 'Capt. Meera Krishnan',
+    peopleAffected: 4850,
+    vulnerablePopulation: 1120,
+    estimatedImpactAreaKm2: 18.4,
+    immediateNeeds: ['drinking_water', 'medical_kits', 'food', 'rescue_equipment'],
+    evidenceUrls: ['/assets/aistudio/Screenshot_2026-11-20_191220_271d894c.png'],
+    verificationStatus: 'verified',
+    riskScore: 86,
+    priorityScore: 88,
+    assignedOrgId: 'org-central-cmd',
+    assignedTeam: 'Swift Water Rescue Alpha',
+    mode: 'demo',
+    ownerId: 'cmd-local-01',
+    notes: [
+      {
+        id: 'note-1',
+        text: 'Shelter at Velachery Govt School reached 78% occupancy; backup generators requested.',
+        author: 'Capt. Meera Krishnan',
+        createdAt: ago(55),
+      },
+    ],
+    history: [
+      { id: 'h-1', timestamp: ago(140), actor: 'Capt. Meera Krishnan', role: 'field_responder', action: 'Incident reported', newStatus: 'reported' },
+      { id: 'h-2', timestamp: ago(110), actor: 'Command Operator', role: 'emergency_commander', action: 'Verified via hydro-gauge & responder evidence', previousStatus: 'reported', newStatus: 'verified' },
+      { id: 'h-3', timestamp: ago(65), actor: 'Command Operator', role: 'emergency_commander', action: 'Escalated to Critical — rapid water rise', previousStatus: 'verified', newStatus: 'escalated' },
+    ],
+    createdAt: ago(140),
+    updatedAt: ago(25),
+  };
+
+  const inc2: Incident = {
+    id: 'demo-inc-2',
+    title: 'Coastal Power Grid Failure & Cold-Chain Risk — Mahabalipuram Corridor',
+    description:
+      'High gusting winds felled 3 distribution feeders supplying two coastal primary health centers and three evacuation shelters. Backup diesel reserves projected to last 14 hours.',
+    type: 'power_failure',
+    severity: 'high',
+    status: 'active',
+    lat: 12.6269,
+    lng: 80.1927,
+    address: 'ECR Coastal Feeder Zone, Mahabalipuram',
+    region: 'Chengalpattu Basin',
+    reportedAt: ago(95),
+    source: 'District Utility Liaison',
+    reporter: 'Arjun Subramanian',
+    peopleAffected: 1920,
+    vulnerablePopulation: 430,
+    estimatedImpactAreaKm2: 9.2,
+    immediateNeeds: ['power_equipment', 'medical_kits', 'drinking_water'],
+    evidenceUrls: [],
+    verificationStatus: 'verified',
+    riskScore: 71,
+    priorityScore: 74,
+    assignedOrgId: 'org-med-aid',
+    assignedTeam: 'Grid & Cold-Chain Support 2',
+    mode: 'demo',
+    ownerId: 'cmd-local-01',
+    notes: [],
+    history: [
+      { id: 'h-4', timestamp: ago(95), actor: 'Arjun Subramanian', role: 'field_responder', action: 'Incident reported', newStatus: 'reported' },
+      { id: 'h-5', timestamp: ago(80), actor: 'Command Operator', role: 'emergency_commander', action: 'Verified and marked Active', previousStatus: 'reported', newStatus: 'active' },
+    ],
+    createdAt: ago(95),
+    updatedAt: ago(40),
+  };
+
+  const inc3: Incident = {
+    id: 'demo-inc-3',
+    title: 'Embankment Slope Instability — Western Hill Access Road',
+    description:
+      'Saturated hillside soil shows tension cracks above secondary evacuation route. Road currently passable for light vehicles only; geological inspection requested.',
+    type: 'landslide',
+    severity: 'medium',
+    status: 'under_review',
+    lat: 12.8406,
+    lng: 80.0604,
+    address: 'Guduvanchery Ridge Link',
+    region: 'Kancheepuram District',
+    reportedAt: ago(48),
+    source: 'Citizen Report #CR-441',
+    reporter: 'Priya Narayanan',
+    peopleAffected: 410,
+    vulnerablePopulation: 85,
+    estimatedImpactAreaKm2: 2.1,
+    immediateNeeds: ['shelter', 'hygiene_kits'],
+    evidenceUrls: [],
+    verificationStatus: 'pending',
+    riskScore: 52,
+    priorityScore: 54,
+    assignedOrgId: 'org-civic-ngo',
+    assignedTeam: 'Geo-Recon Patrol 4',
+    mode: 'demo',
+    ownerId: 'cmd-local-01',
+    notes: [],
+    history: [
+      { id: 'h-6', timestamp: ago(48), actor: 'Priya Narayanan', role: 'citizen_reporter', action: 'Citizen alert submitted', newStatus: 'reported' },
+    ],
+    createdAt: ago(48),
+    updatedAt: ago(30),
+  };
+
+  const req1: ReliefRequest = {
+    id: 'demo-req-1',
+    incidentId: inc1.id,
+    orgId: 'org-civic-ngo',
+    requesterRole: 'field_responder',
+    requesterName: 'Velachery Relief Shelter Coordinator',
+    contactMasked: '+91-98***-***21',
+    locationName: 'Velachery Government High School Shelter',
+    lat: 12.9762,
+    lng: 80.2211,
+    peopleAffected: 1250,
+    familiesAffected: 310,
+    vulnerableGroups: ['elderly', 'infants', 'medical_dependent'],
+    urgency: 'critical',
+    items: [
+      { category: 'drinking_water', itemName: 'Potable Drinking Water Packs (20L)', quantity: 900, fulfilledQuantity: 0, unit: 'packs' },
+      { category: 'medical_kits', itemName: 'Emergency Trauma & First-Aid Kits', quantity: 220, fulfilledQuantity: 0, unit: 'kits' },
+      { category: 'food', itemName: 'Ready-to-Eat High-Energy Ration Kits', quantity: 650, fulfilledQuantity: 0, unit: 'kits' },
+    ],
+    notes: 'High-clearance truck recommended; secondary north gate remains dry.',
+    status: 'prioritized',
+    verificationStatus: 'verified',
+    priorityScore: 91,
+    priorityCategory: 'critical',
+    priorityBreakdown: {
+      severityScore: 95,
+      needScore: 88,
+      vulnerabilityScore: 90,
+      urgencyScore: 95,
+      accessScore: 80,
+      weights: { S: 0.3, N: 0.25, V: 0.2, U: 0.15, A: 0.1 },
+      algorithmicScore: 91,
+      algorithmicCategory: 'critical',
+      calculationVersion: 'priority-v1.0',
+      missingInformation: [],
+    },
+    mode: 'demo',
+    ownerId: 'cmd-local-01',
+    createdAt: ago(70),
+    updatedAt: ago(20),
+  };
+
+  const req2: ReliefRequest = {
+    id: 'demo-req-2',
+    incidentId: inc2.id,
+    orgId: 'org-med-aid',
+    requesterRole: 'logistics_manager',
+    requesterName: 'Mahabalipuram PHC Medical Officer',
+    contactMasked: '+91-94***-***88',
+    locationName: 'Coastal Primary Health Center',
+    lat: 12.6208,
+    lng: 80.1945,
+    peopleAffected: 480,
+    familiesAffected: 115,
+    vulnerableGroups: ['medical_dependent', 'pregnant_women'],
+    urgency: 'high',
+    items: [
+      { category: 'power_equipment', itemName: 'Portable 5kW Relief Generators', quantity: 6, fulfilledQuantity: 0, unit: 'units' },
+      { category: 'drinking_water', itemName: 'Potable Drinking Water Packs (20L)', quantity: 300, fulfilledQuantity: 0, unit: 'packs' },
+    ],
+    notes: 'Insulin and vaccine refrigeration requires stabilized power within 8 hours.',
+    status: 'verified',
+    verificationStatus: 'verified',
+    priorityScore: 76,
+    priorityCategory: 'high',
+    priorityBreakdown: {
+      severityScore: 75,
+      needScore: 78,
+      vulnerabilityScore: 82,
+      urgencyScore: 75,
+      accessScore: 65,
+      weights: { S: 0.3, N: 0.25, V: 0.2, U: 0.15, A: 0.1 },
+      algorithmicScore: 76,
+      algorithmicCategory: 'high',
+      calculationVersion: 'priority-v1.0',
+      missingInformation: [],
+    },
+    mode: 'demo',
+    ownerId: 'cmd-local-01',
+    createdAt: ago(50),
+    updatedAt: ago(15),
+  };
+
+  const vehicles: Vehicle[] = [
+    {
+      id: 'demo-veh-1',
+      callsign: 'RF-TRK-104 (High-Clearance 6x6)',
+      vehicleType: 'heavy_truck',
+      orgId: 'org-rapid-relief',
+      warehouseId: wh1.id,
+      capacityKg: 8000,
+      capacityUnits: 2500,
+      status: 'available',
+      driverTeam: 'Crew Alpha-4 (R. Karthik)',
+      lat: 13.0827,
+      lng: 80.2707,
+      lastLocationAt: ago(8),
+      gpsSource: 'simulated_demo',
+      assignedDispatchId: null,
+      mode: 'demo',
+      updatedAt: ago(8),
+    },
+    {
+      id: 'demo-veh-2',
+      callsign: 'RF-MED-208 (Cold-Chain Van)',
+      vehicleType: 'ambulance',
+      orgId: 'org-med-aid',
+      warehouseId: wh2.id,
+      capacityKg: 2500,
+      capacityUnits: 1200,
+      status: 'available',
+      driverTeam: 'Med Logistics 2 (S. Divya)',
+      lat: 12.9675,
+      lng: 79.9419,
+      lastLocationAt: ago(5),
+      gpsSource: 'simulated_demo',
+      assignedDispatchId: null,
+      mode: 'demo',
+      updatedAt: ago(5),
+    },
+    {
+      id: 'demo-veh-3',
+      callsign: 'RF-UTL-312 (4x4 Flood Support)',
+      vehicleType: '4x4_utility',
+      orgId: 'org-civic-ngo',
+      warehouseId: wh3.id,
+      capacityKg: 1800,
+      capacityUnits: 900,
+      status: 'in_transit',
+      driverTeam: 'Field Convoy 7 (M. Vikram)',
+      lat: 12.835,
+      lng: 80.125,
+      lastLocationAt: ago(3),
+      gpsSource: 'simulated_demo',
+      assignedDispatchId: 'demo-dsp-1',
+      mode: 'demo',
+      updatedAt: ago(3),
+    },
+  ];
+
+  const stockMovements: StockMovement[] = [
+    {
+      id: 'demo-mov-1',
+      stockId: 'demo-inv-1',
+      warehouseId: wh1.id,
+      itemName: 'Potable Drinking Water Packs (20L)',
+      type: 'inbound',
+      quantity: 1200,
+      previousAvailable: 2400,
+      newAvailable: 3600,
+      reason: 'Pre-monsoon regional replenishment',
+      actor: 'Warehouse Operator',
+      role: 'warehouse_operator',
+      mode: 'demo',
+      createdAt: ago(180),
+    },
+    {
+      id: 'demo-mov-2',
+      stockId: 'demo-inv-3',
+      warehouseId: wh1.id,
+      itemName: 'Emergency Trauma & First-Aid Kits',
+      type: 'reservation',
+      quantity: 70,
+      previousAvailable: 210,
+      newAvailable: 140,
+      reason: 'Reserved for Tambaram Clinic emergency staging',
+      actor: 'Logistics Manager',
+      role: 'logistics_manager',
+      mode: 'demo',
+      createdAt: ago(60),
+    },
+  ];
+
+  const riskAssessments: RiskAssessment[] = [
+    {
+      id: 'demo-risk-1',
+      incidentId: inc1.id,
+      incidentTitle: inc1.title,
+      calculationVersion: 'risk-det-v1.2',
+      overallScore: 86,
+      band: 'Critical',
+      environmentalRisk: 88,
+      humanImpactRisk: 91,
+      infrastructureRisk: 84,
+      supplyRisk: 78,
+      accessRisk: 85,
+      factors: [
+        { key: 'incident_severity', label: 'Incident Severity', rawValue: 'critical', normalizedScore: 95, weight: 0.25, missing: false },
+        { key: 'population_affected', label: 'Population Affected', rawValue: 4850, normalizedScore: 90, weight: 0.2, missing: false },
+        { key: 'vulnerability_ratio', label: 'Vulnerable Population', rawValue: 1120, normalizedScore: 88, weight: 0.15, missing: false },
+        { key: 'rainfall_intensity', label: 'Rainfall / Weather Exposure', rawValue: 'Heavy Rain Trigger', normalizedScore: 84, weight: 0.2, missing: false },
+        { key: 'supply_shortage', label: 'Local Medical Stock Deficit', rawValue: 'Trauma Kits Below Min', normalizedScore: 76, weight: 0.1, missing: false },
+        { key: 'access_disruption', label: 'Access Disruption', rawValue: 'Inundated Approaches', normalizedScore: 82, weight: 0.1, missing: false },
+      ],
+      missingFactors: [],
+      incompleteDataWarning: false,
+      confidenceScore: 0.89,
+      sourceIds: [inc1.id, wh1.id],
+      explanation: 'Deterministic system classification (not an official disaster declaration): High population exposure combined with critical severity and below-threshold local trauma kit stock.',
+      mode: 'demo',
+      createdAt: ago(25),
+    },
+  ];
+
+  const dispatches: Dispatch[] = [
+    {
+      id: 'demo-dsp-1',
+      allocationId: 'demo-alloc-seed',
+      requestId: req2.id,
+      incidentId: inc2.id,
+      warehouseId: wh3.id,
+      warehouseName: wh3.name,
+      vehicleId: 'demo-veh-3',
+      vehicleCallsign: 'RF-UTL-312 (4x4 Flood Support)',
+      destinationName: 'Coastal Primary Health Center',
+      destinationLat: 12.6208,
+      destinationLng: 80.1945,
+      status: 'in_transit',
+      route: {
+        id: 'demo-route-1',
+        provider: 'haversine_fallback',
+        origin: { lat: wh3.lat, lng: wh3.lng, label: wh3.name },
+        destination: { lat: 12.6208, lng: 80.1945, label: 'Coastal Primary Health Center' },
+        waypoints: [],
+        distanceKm: 24.8,
+        durationMin: 42,
+        geometry: [
+          { lat: wh3.lat, lng: wh3.lng },
+          { lat: 12.66, lng: 80.08 },
+          { lat: 12.6208, lng: 80.1945 },
+        ],
+        instructions: ['Depart Chengalpattu Depot east toward ECR corridor', 'Proceed south to Mahabalipuram PHC'],
+        roadConditionsNotice: 'ROAD CONDITIONS NOT VERIFIED — Verify local road closures before movement.',
+        alternativesCount: 1,
+        timestamp: ago(20),
+        freshnessStatus: 'fresh',
+      },
+      currentLat: 12.66,
+      currentLng: 80.08,
+      gpsLabel: 'SIMULATED DEMO TRACKING',
+      events: [
+        { id: 'de-1', status: 'dispatch_created', note: 'Initial forward stabilization dispatch approved', actor: 'Command Operator', timestamp: ago(35) },
+        { id: 'de-2', status: 'loading', note: 'Verified cargo manifest at South Basin Depot', actor: 'Warehouse Operator', timestamp: ago(28) },
+        { id: 'de-3', status: 'in_transit', note: 'Convoy departed toward ECR corridor', actor: 'Field Convoy 7', timestamp: ago(18) },
+      ],
+      mode: 'demo',
+      createdAt: ago(35),
+      updatedAt: ago(3),
+    },
+  ];
+
+  const notifications: AppNotification[] = [
+    {
+      id: 'demo-notif-1',
+      dedupKey: 'demo:inc:escalated:demo-inc-1',
+      userId: 'all',
+      orgId: 'org-central-cmd',
+      eventType: 'incident.severity_changed',
+      severity: 'critical',
+      title: 'Critical Incident Escalated: Adyar River Basin Flash Flood',
+      message: 'Risk score crossed Critical band (86/100). 4,850 people affected; immediate water & trauma kit allocation advised.',
+      entityType: 'incident',
+      entityId: inc1.id,
+      read: false,
+      channel: 'in_app',
+      mode: 'demo',
+      createdAt: ago(24),
+    },
+    {
+      id: 'demo-notif-2',
+      dedupKey: 'demo:inv:shortage:demo-inv-3',
+      userId: 'all',
+      orgId: 'org-rapid-relief',
+      eventType: 'inventory.critical_shortage',
+      severity: 'high',
+      title: 'Critical Stock Shortage: Emergency Trauma Kits at Central Hub',
+      message: 'Available stock (140 kits) dropped below minimum safety threshold (200 kits). Split allocation with Inland Depot recommended.',
+      entityType: 'inventory',
+      entityId: 'demo-inv-3',
+      read: false,
+      channel: 'in_app',
+      mode: 'demo',
+      createdAt: ago(16),
+    },
+  ];
+
+  return {
+    incidents: [inc1, inc2, inc3],
+    reliefRequests: [req1, req2],
+    warehouses: [wh1, wh2, wh3],
+    inventory,
+    stockMovements,
+    vehicles,
+    allocations: [],
+    dispatches,
+    riskAssessments,
+    predictions: [],
+    notifications,
+  };
+}
+
+function createInitialState(): StoreState {
+  const demo = buildDemoDataset();
+  return {
+    organizations: createDefaultOrganizations(),
+    incidents: [...demo.incidents],
+    weatherObservations: [],
+    riskAssessments: [...demo.riskAssessments],
+    predictions: [...demo.predictions],
+    reliefRequests: [...demo.reliefRequests],
+    warehouses: [...demo.warehouses],
+    inventory: [...demo.inventory],
+    stockMovements: [...demo.stockMovements],
+    allocations: [...demo.allocations],
+    vehicles: [...demo.vehicles],
+    dispatches: [...demo.dispatches],
+    notifications: [...demo.notifications],
+    aiTasks: [],
+    events: [],
+    auditLogs: [
+      {
+        id: uuidv4(),
+        timestamp: new Date().toISOString(),
+        actor: 'System Bootstrap',
+        role: 'super_admin',
+        orgId: 'org-central-cmd',
+        action: 'system.initialized',
+        entityType: 'system',
+        entityId: 'resqflow-core',
+        summary: 'RESQFLOW AI store initialized with isolated Demo dataset and empty Operational dataset.',
+        mode: 'demo',
+      },
+    ],
+    integrations: createDefaultIntegrations(),
+    settings: {
+      priorityWeights: { S: 0.3, N: 0.25, V: 0.2, U: 0.15, A: 0.1 },
+      weatherFreshnessSeconds: 900,
+      inventoryFreshnessSeconds: 1800,
+    },
+  };
+}
+
+class PersistentStore {
+  public state: StoreState;
+
+  constructor() {
+    this.state = this.load();
+  }
+
+  private load(): StoreState {
+    try {
+      if (fs.existsSync(STORE_FILE)) {
+        const raw = fs.readFileSync(STORE_FILE, 'utf8');
+        const parsed = JSON.parse(raw) as StoreState;
+        if (parsed && Array.isArray(parsed.incidents) && Array.isArray(parsed.warehouses)) {
+          // Always refresh integration status for runtime env keys
+          parsed.integrations = createDefaultIntegrations();
+          return parsed;
+        }
+      }
+    } catch (err) {
+      console.error('Failed to load store file, recreating initial state:', err);
+    }
+    const fresh = createInitialState();
+    this.save(fresh);
+    return fresh;
+  }
+
+  public save(nextState: StoreState = this.state) {
+    try {
+      if (!fs.existsSync(DATA_DIR)) {
+        fs.mkdirSync(DATA_DIR, { recursive: true });
+      }
+      fs.writeFileSync(STORE_FILE, JSON.stringify(nextState, null, 2), 'utf8');
+    } catch (err) {
+      console.error('Failed to persist store file:', err);
+    }
+  }
+
+  public addAudit(entry: Omit<AuditLog, 'id' | 'timestamp'>): AuditLog {
+    const log: AuditLog = {
+      id: uuidv4(),
+      timestamp: new Date().toISOString(),
+      ...entry,
+    };
+    this.state.auditLogs.unshift(log);
+    if (this.state.auditLogs.length > 500) {
+      this.state.auditLogs.length = 500;
+    }
+    this.save();
+    return log;
+  }
+
+  public addNotification(
+    notif: Omit<AppNotification, 'id' | 'createdAt' | 'read'>
+  ): AppNotification | null {
+    // Deduplicate unread alerts with the same dedupKey within 10 minutes
+    const tenMinsAgo = Date.now() - 10 * 60_000;
+    const duplicate = this.state.notifications.find(
+      (n) => n.dedupKey === notif.dedupKey && !n.read && new Date(n.createdAt).getTime() > tenMinsAgo
+    );
+    if (duplicate) return null;
+
+    const record: AppNotification = {
+      id: uuidv4(),
+      read: false,
+      createdAt: new Date().toISOString(),
+      ...notif,
+    };
+    this.state.notifications.unshift(record);
+    if (this.state.notifications.length > 200) {
+      this.state.notifications.length = 200;
+    }
+    this.save();
+    return record;
+  }
+
+  public updateIntegrationHealth(
+    id: string,
+    patch: Partial<IntegrationHealth>
+  ) {
+    const item = this.state.integrations.find((i) => i.id === id);
+    if (item) {
+      Object.assign(item, patch);
+      this.save();
+    }
+  }
+
+  public resetDemoData(): void {
+    const keepOp = <T extends { mode: DataMode }>(arr: T[]) => arr.filter((x) => x.mode === 'operational');
+    const demo = buildDemoDataset();
+    this.state.incidents = [...keepOp(this.state.incidents), ...demo.incidents];
+    this.state.reliefRequests = [...keepOp(this.state.reliefRequests), ...demo.reliefRequests];
+    this.state.warehouses = [...keepOp(this.state.warehouses), ...demo.warehouses];
+    this.state.inventory = [...keepOp(this.state.inventory), ...demo.inventory];
+    this.state.stockMovements = [...keepOp(this.state.stockMovements), ...demo.stockMovements];
+    this.state.vehicles = [...keepOp(this.state.vehicles), ...demo.vehicles];
+    this.state.allocations = [...keepOp(this.state.allocations), ...demo.allocations];
+    this.state.dispatches = [...keepOp(this.state.dispatches), ...demo.dispatches];
+    this.state.riskAssessments = [...keepOp(this.state.riskAssessments), ...demo.riskAssessments];
+    this.state.predictions = [...keepOp(this.state.predictions), ...demo.predictions];
+    this.state.notifications = [...keepOp(this.state.notifications), ...demo.notifications];
+    this.save();
+  }
+}
+
+export const store = new PersistentStore();
