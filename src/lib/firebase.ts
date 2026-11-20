@@ -45,10 +45,14 @@ export interface FirestoreErrorInfo {
   };
 }
 
-const app = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
+const cfg = firebaseConfig as typeof firebaseConfig & { firestoreDatabaseId?: string };
+const app = getApps().length > 0 ? getApp() : initializeApp(cfg);
 export const auth = getAuth(app);
-export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
-export const firebaseProjectId = firebaseConfig.projectId;
+export const db = getFirestore(
+  app,
+  cfg.firestoreDatabaseId || 'ai-studio-5791098d-6842-4915-9d33-3e53282628e2'
+);
+export const firebaseProjectId = cfg.projectId;
 
 export const WORKSPACE_SCOPES = [
   'https://www.googleapis.com/auth/drive.readonly',

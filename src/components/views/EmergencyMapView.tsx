@@ -45,11 +45,12 @@ const RoutePolylinesOverlay: React.FC<{ dispatches: Dispatch[]; visible: boolean
   const map = useMap();
 
   useEffect(() => {
-    if (!map || !visible || typeof google === 'undefined' || !google.maps?.Polyline) return;
-    const polylines: google.maps.Polyline[] = [];
+    const g = (window as any).google;
+    if (!map || !visible || !g?.maps?.Polyline) return;
+    const polylines: { setMap: (m: unknown) => void }[] = [];
     for (const d of dispatches) {
       if (d.route?.geometry && d.route.geometry.length >= 2) {
-        const poly = new google.maps.Polyline({
+        const poly = new g.maps.Polyline({
           path: d.route.geometry,
           geodesic: true,
           strokeColor: '#06b6d4',
