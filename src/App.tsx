@@ -28,7 +28,9 @@ import {
   Warehouse as WarehouseIcon,
   X,
 } from 'lucide-react';
-import { apiRequest, setApiActor, useRealtimeEvents } from './lib/api';
+import { apiRequest, setApiActor, useOfflineSync, useRealtimeEvents } from './lib/api';
+import { OfflineSyncPanel } from './components/OfflineSyncPanel';
+import { PWAInstallButton } from './components/PWAInstallButton';
 import {
   auth,
   signInWithGoogleWorkspace,
@@ -210,6 +212,16 @@ export default function App() {
       fetchAllData();
     }
   });
+
+  // Persistent Offline Action Queue auto-sync lifecycle
+  const offlineSync = useOfflineSync(
+    (result) => {
+      if (result.syncedCount > 0) {
+        fetchAllData();
+      }
+    },
+    connectionState
+  );
 
   const handleGoogleSignIn = async () => {
     setAuthError(null);
@@ -407,7 +419,20 @@ export default function App() {
               </div>
             </div>
 
-            <div className="flex items-center gap-2.5">
+            <div className="flex items-center gap-2">
+              <OfflineSyncPanel
+                queuedActions={offlineSync.queuedActions}
+                isSyncing={offlineSync.isSyncing}
+                isOffline={offlineSync.isOffline}
+                browserOnline={offlineSync.browserOnline}
+                simulatedOffline={offlineSync.simulatedOffline}
+                lastSyncResult={offlineSync.lastSyncResult}
+                onSyncNow={() => offlineSync.triggerSync(false)}
+                onClearLastResult={offlineSync.clearLastSyncResult}
+              />
+
+              <PWAInstallButton />
+
               <button
                 type="button"
                 onClick={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}

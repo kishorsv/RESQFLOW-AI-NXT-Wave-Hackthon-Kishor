@@ -5,8 +5,8 @@ const BASE = 'http://127.0.0.1:3000/api/v1';
 
 async function req(
   path: string,
-  options: { method?: string; body?: unknown; role?: string } = {}
-): Promise<{ status: number; data: any; text: string }> {
+  options: { method?: string; body?: unknown; role?: string; headers?: Record<string, string> } = {}
+): Promise<{ status: number; data: any; text: string; headers: Headers }> {
   const resp = await fetch(`${BASE}${path}`, {
     method: options.method || 'GET',
     headers: {
@@ -16,6 +16,7 @@ async function req(
       'x-resqflow-email': 'e2e@resqflow.local',
       'x-resqflow-role': options.role || 'emergency_commander',
       'x-resqflow-org': 'org-central-cmd',
+      ...(options.headers || {}),
     },
     body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
   });
@@ -26,7 +27,7 @@ async function req(
   } catch {
     data = text;
   }
-  return { status: resp.status, data, text };
+  return { status: resp.status, data, text, headers: resp.headers };
 }
 
 function assert(cond: boolean, msg: string) {
@@ -280,6 +281,68 @@ async function runSuite() {
       opList.data.incidents.some((i: any) => i.id === opIncidentId),
       'Demo reset corrupted Operational Mode data!'
     );
+  });
+
+  await step('Offline Queue Replay Idempotency + /sync/status + PWA Manifest & Icons', async () => {
+    const offlineActionId = `off-e2e-${Date.now()}`;
+    const payload = {
+      title: 'Offline Queued Coastal Bridge Washout',
+      description: 'Submitted during network outage and replayed on reconnect.',
+      type: 'infrastructure_failure',
+      severity: 'high',
+      lat: 12.912,
+      lng: 80.184,
+      address: 'OMR Bridge Km 14',
+      region: 'Test Basin',
+      peopleAffected: 320,
+      vulnerablePopulation: 60,
+      mode: 'operational',
+    };
+
+    const firstSync = await req('/incidents', {
+      method: 'POST',
+      body: payload,
+      headers: {
+        'x-resqflow-offline-action-id': offlineActionId,
+        'x-resqflow-offline-replay': 'true',
+      },
+    });
+    assert(firstSync.status === 201 && firstSync.data.incident?.id, `First offline replay failed: ${firstSync.text}`);
+
+    // Duplicate replay (e.g. SW Background Sync + window online race) must return exact cached record without creating a duplicate
+    const secondSync = await req('/incidents', {
+      method: 'POST',
+      body: payload,
+      headers: {
+        'x-resqflow-offline-action-id': offlineActionId,
+        'x-resqflow-offline-replay': 'true',
+      },
+    });
+    assert(
+      secondSync.status === 201 &&
+        secondSync.headers.get('x-resqflow-idempotent-replay') === 'true' &&
+        secondSync.data.incident?.id === firstSync.data.incident.id,
+      `Idempotent replay failed: status=${secondSync.status} header=${secondSync.headers.get('x-resqflow-idempotent-replay')}`
+    );
+
+    const syncStatus = await req('/sync/status');
+    assert(
+      syncStatus.status === 200 &&
+        syncStatus.data.offlineReplayedCount >= 1 &&
+        syncStatus.data.recentActions.some((a: any) => a.actionId === offlineActionId),
+      `Sync status check failed: ${syncStatus.text}`
+    );
+
+    // Verify PWA Manifest & PNG icons are served cleanly
+    const manifestResp = await fetch('http://127.0.0.1:3000/manifest.webmanifest');
+    assert(manifestResp.status === 200, `Manifest returned ${manifestResp.status}`);
+    const manifest = await manifestResp.json();
+    assert(manifest.short_name === 'RESQFLOW' && manifest.display === 'standalone', 'Invalid manifest fields');
+
+    for (const iconPath of ['/pwa-192x192.png', '/pwa-512x512.png', '/pwa-maskable-512x512.png', '/apple-touch-icon.png']) {
+      const iconResp = await fetch(`http://127.0.0.1:3000${iconPath}`);
+      assert(iconResp.status === 200, `${iconPath} returned ${iconResp.status}`);
+    }
   });
 
   console.log(`\nALL ${passed} END-TO-END TESTS PASSED SUCCESSFULLY.`);

@@ -74,6 +74,88 @@ app.use(attachActor);
 const api = express.Router();
 
 // ============================================================================
+// 0. OFFLINE QUEUE IDEMPOTENCY & REPLAY MIDDLEWARE
+// ============================================================================
+
+const IDEMPOTENT_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
+
+api.use((req: AuthedRequest, res, next) => {
+  if (!IDEMPOTENT_METHODS.has(req.method.toUpperCase())) {
+    return next();
+  }
+  if (req.path.startsWith('/ai/') || req.path.startsWith('/sync/')) {
+    return next();
+  }
+
+  const actionIdRaw = req.header('x-resqflow-offline-action-id');
+  const actionId = actionIdRaw ? actionIdRaw.trim() : '';
+  if (!actionId) {
+    return next();
+  }
+
+  const existing = store.getOfflineIdempotency(actionId);
+  if (existing) {
+    res.setHeader('X-Resqflow-Idempotent-Replay', 'true');
+    return res.status(existing.status).json(existing.body);
+  }
+
+  const isOfflineReplay = req.header('x-resqflow-offline-replay') === 'true';
+  const origJson = res.json.bind(res);
+
+  res.json = ((body: unknown) => {
+    const statusCode = res.statusCode || 200;
+    if (statusCode >= 200 && statusCode < 300) {
+      store.recordOfflineIdempotency({
+        actionId,
+        method: req.method.toUpperCase(),
+        path: req.path,
+        status: statusCode,
+        body,
+        processedAt: new Date().toISOString(),
+        replayedFromOffline: isOfflineReplay,
+      });
+
+      if (isOfflineReplay && req.actor) {
+        const mode: DataMode = req.body?.mode === 'operational' ? 'operational' : 'demo';
+        store.addAudit({
+          actor: req.actor.name,
+          role: req.actor.role,
+          orgId: req.actor.orgId,
+          action: 'offline.action_synced',
+          entityType: 'offline_sync',
+          entityId: actionId,
+          summary: `Synced queued offline action ${req.method.toUpperCase()} ${req.path}`,
+          mode,
+        });
+      }
+    }
+    return origJson(body);
+  }) as typeof res.json;
+
+  return next();
+});
+
+api.get('/sync/status', (_req, res) => {
+  const records = Object.values(store.state.offlineIdempotency).sort((a, b) =>
+    b.processedAt.localeCompare(a.processedAt)
+  );
+  res.json({
+    status: 'ready',
+    totalIdempotentActions: records.length,
+    offlineReplayedCount: records.filter((r) => r.replayedFromOffline).length,
+    recentActions: records.slice(0, 20).map((r) => ({
+      actionId: r.actionId,
+      method: r.method,
+      path: r.path,
+      status: r.status,
+      processedAt: r.processedAt,
+      replayedFromOffline: r.replayedFromOffline,
+    })),
+    timestamp: new Date().toISOString(),
+  });
+});
+
+// ============================================================================
 // 1. HEALTH & OBSERVABILITY ENDPOINTS
 // ============================================================================
 

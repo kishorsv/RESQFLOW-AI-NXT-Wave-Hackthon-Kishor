@@ -45,6 +45,17 @@ export interface StoreState {
     weatherFreshnessSeconds: number;
     inventoryFreshnessSeconds: number;
   };
+  offlineIdempotency: Record<string, OfflineIdempotencyRecord>;
+}
+
+export interface OfflineIdempotencyRecord {
+  actionId: string;
+  method: string;
+  path: string;
+  status: number;
+  body: unknown;
+  processedAt: string;
+  replayedFromOffline: boolean;
 }
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
@@ -825,6 +836,7 @@ function createInitialState(): StoreState {
       weatherFreshnessSeconds: 900,
       inventoryFreshnessSeconds: 1800,
     },
+    offlineIdempotency: {},
   };
 }
 
@@ -843,6 +855,9 @@ class PersistentStore {
         if (parsed && Array.isArray(parsed.incidents) && Array.isArray(parsed.warehouses)) {
           // Always refresh integration status for runtime env keys
           parsed.integrations = createDefaultIntegrations();
+          if (!parsed.offlineIdempotency || typeof parsed.offlineIdempotency !== 'object') {
+            parsed.offlineIdempotency = {};
+          }
           return parsed;
         }
       }
@@ -928,6 +943,29 @@ class PersistentStore {
     this.state.riskAssessments = [...keepOp(this.state.riskAssessments), ...demo.riskAssessments];
     this.state.predictions = [...keepOp(this.state.predictions), ...demo.predictions];
     this.state.notifications = [...keepOp(this.state.notifications), ...demo.notifications];
+    this.save();
+  }
+
+  public getOfflineIdempotency(actionId: string): OfflineIdempotencyRecord | undefined {
+    return this.state.offlineIdempotency[actionId];
+  }
+
+  public recordOfflineIdempotency(record: OfflineIdempotencyRecord): void {
+    this.state.offlineIdempotency[record.actionId] = record;
+    const keys = Object.keys(this.state.offlineIdempotency);
+    if (keys.length > 500) {
+      keys
+        .sort(
+          (a, b) =>
+            this.state.offlineIdempotency[a].processedAt.localeCompare(
+              this.state.offlineIdempotency[b].processedAt
+            )
+        )
+        .slice(0, keys.length - 500)
+        .forEach((k) => {
+          delete this.state.offlineIdempotency[k];
+        });
+    }
     this.save();
   }
 }

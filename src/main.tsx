@@ -1,7 +1,32 @@
 import { createRoot } from 'react-dom/client';
+import { registerSW } from 'virtual:pwa-register';
 import App from './App.tsx';
 import { ErrorBoundary } from './components/ErrorBoundary.tsx';
+import { isSimulatedOffline } from './lib/offlineQueue.ts';
 import './index.css';
+
+// Register RESQFLOW AI Service Worker (offline caching + persistent IndexedDB Background Sync)
+if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
+  registerSW({
+    immediate: true,
+    onRegisteredSW(_swUrl, registration) {
+      const syncFlag = () => {
+        const target = navigator.serviceWorker.controller || registration?.active;
+        if (target) {
+          target.postMessage({
+            type: 'SET_SIMULATED_OFFLINE',
+            enabled: isSimulatedOffline(),
+          });
+        }
+      };
+      syncFlag();
+      navigator.serviceWorker.addEventListener('controllerchange', syncFlag);
+    },
+    onRegisterError(err) {
+      console.warn('Service Worker registration deferred:', err);
+    },
+  });
+}
 
 // Tier 1 Google Maps Platform Demo Key Quota Defense (registered BEFORE React mounts)
 declare global {
