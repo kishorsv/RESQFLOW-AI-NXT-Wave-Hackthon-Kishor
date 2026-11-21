@@ -327,9 +327,24 @@ export async function syncFirestoreUserProfile(
 }
 
 /**
- * Primary Google Sign-In flow using Firebase's redirect-based OAuth navigation
- * (`signInWithRedirect`) — zero popups, zero `window.open`, standard identity scopes only.
- * Must be invoked directly from a user click event so navigation stays bound to the gesture.
+ * Primary Google Sign-In & Sign-Up flow using Firebase popup (`signInWithPopup`).
+ * Identity scopes only. Highly reliable on cross-origin deployments (like Vercel)
+ * and immune to third-party cookie/storage partitioning blocks.
+ */
+export async function signInWithGoogleIdentity(): Promise<{
+  user: User;
+  idToken: string;
+}> {
+  const provider = new GoogleAuthProvider();
+  provider.setCustomParameters({ prompt: 'select_account' });
+  const result = await signInWithPopup(auth, provider);
+  const idToken = await result.user.getIdToken();
+  return { user: result.user, idToken };
+}
+
+/**
+ * Secondary/fallback Google Sign-In flow using Firebase's redirect-based OAuth navigation
+ * (`signInWithRedirect`) when popups are explicitly blocked by the browser.
  */
 export async function startGoogleSignInRedirect(nextPath = '/dashboard'): Promise<void> {
   const provider = new GoogleAuthProvider();

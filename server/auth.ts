@@ -457,7 +457,10 @@ export function verifyCsrfForCookieAuth(req: Request, res: Response, next: NextF
   });
 }
 
-function findOrCreateGoogleUser(verified: VerifiedFirebaseToken): {
+function findOrCreateGoogleUser(
+  verified: VerifiedFirebaseToken,
+  requestedRole?: UserRole
+): {
   user: AuthUserRecord;
   created: boolean;
 } {
@@ -490,7 +493,11 @@ function findOrCreateGoogleUser(verified: VerifiedFirebaseToken): {
   }
 
   const initialRole: UserRole =
-    normalizedEmail === INITIAL_ADMIN_EMAIL && verified.emailVerified ? 'super_admin' : 'field_responder';
+    normalizedEmail === INITIAL_ADMIN_EMAIL && verified.emailVerified
+      ? 'super_admin'
+      : requestedRole && SIGNUP_ALLOWED_ROLES.includes(requestedRole)
+        ? requestedRole
+        : 'field_responder';
 
   const createdUser: AuthUserRecord = {
     id: uuidv4(),
@@ -552,6 +559,7 @@ const LoginSchema = z.object({
 
 const FirebaseExchangeSchema = z.object({
   idToken: z.string().min(20, 'Valid Google/Firebase ID token is required.'),
+  role: z.enum(['field_responder', 'analyst', 'citizen_reporter']).optional(),
 });
 
 const ForgotPasswordSchema = z.object({
@@ -746,7 +754,7 @@ export function createAuthRouter(): express.Router {
 
     try {
       const verified = await verifyFirebaseIdToken(parsed.data.idToken);
-      const { user, created } = findOrCreateGoogleUser(verified);
+      const { user, created } = findOrCreateGoogleUser(verified, parsed.data.role);
       const { rawToken, session } = createSession(user, String(req.header('user-agent') || ''));
       setSessionCookie(req, res, rawToken);
 

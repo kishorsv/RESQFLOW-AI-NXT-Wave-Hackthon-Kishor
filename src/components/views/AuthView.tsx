@@ -20,7 +20,9 @@ import { apiRequest, setSessionToken } from '../../lib/api';
 import {
   isRunningInIframe,
   mapFirebaseAuthError,
+  signInWithGoogleIdentity,
   startGoogleSignInRedirect,
+  syncFirestoreUserProfile,
 } from '../../lib/firebase';
 import {
   buildLoginUrl,
@@ -101,7 +103,7 @@ export const AuthView: React.FC<AuthViewProps> = ({
 
   const allPasswordChecksPass = passwordChecks.every((c) => c.ok);
 
-  const handleGoogleRedirectSignIn = () => {
+  const handleGoogleSignIn = async () => {
     if (submitting || googleLoading) return;
     setError(null);
     setSuccessMessage(null);
@@ -116,14 +118,50 @@ export const AuthView: React.FC<AuthViewProps> = ({
     }
 
     setGoogleLoading(true);
-    setStatusMessage('Redirecting to Google...');
+    setStatusMessage('Connecting to Google...');
 
-    // Invoke redirect directly from the user click handler without unrelated async delays
-    void startGoogleSignInRedirect(destination).catch((err) => {
-      setError(mapFirebaseAuthError(err));
-      setStatusMessage(null);
+    try {
+      const { user: fbUser, idToken } = await signInWithGoogleIdentity();
+      setStatusMessage('Preparing your command center...');
+
+      const roleToAssign = mode === 'signup' ? signupRole : undefined;
+      const res = await apiRequest<{
+        authenticated: boolean;
+        user: AuthUserProfile;
+        sessionToken?: string;
+      }>('/auth/firebase-exchange', {
+        method: 'POST',
+        body: { idToken, role: roleToAssign },
+      });
+
+      await syncFirestoreUserProfile(fbUser, res.user.role);
+      setSessionToken(res.sessionToken || null);
+      onAuthenticated(res.user, res.sessionToken || null, destination);
+    } catch (err: unknown) {
+      const errCode =
+        typeof err === 'object' && err !== null && 'code' in err
+          ? String((err as { code?: unknown }).code || '')
+          : '';
+
+      if (errCode === 'auth/popup-blocked') {
+        setStatusMessage('Popup blocked. Falling back to redirect...');
+        try {
+          await startGoogleSignInRedirect(destination);
+          return;
+        } catch (redirectErr) {
+          setError(mapFirebaseAuthError(redirectErr));
+          setStatusMessage(null);
+        }
+      } else if (errCode === 'auth/popup-closed-by-user' || errCode === 'auth/cancelled-popup-request') {
+        // User closed the popup window; clean state quietly
+        setStatusMessage(null);
+      } else {
+        setError(mapFirebaseAuthError(err));
+        setStatusMessage(null);
+      }
+    } finally {
       setGoogleLoading(false);
-    });
+    }
   };
 
   const handleLoginSubmit = async (e: React.FormEvent) => {
@@ -394,7 +432,7 @@ export const AuthView: React.FC<AuthViewProps> = ({
                 <button
                   type="button"
                   disabled={busy}
-                  onClick={handleGoogleRedirectSignIn}
+                  onClick={handleGoogleSignIn}
                   className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-white hover:text-[#CBD5E1] underline underline-offset-2"
                 >
                   <RefreshCw className="w-3 h-3" />
@@ -429,7 +467,7 @@ export const AuthView: React.FC<AuthViewProps> = ({
               <button
                 type="button"
                 disabled={busy}
-                onClick={handleGoogleRedirectSignIn}
+                onClick={handleGoogleSignIn}
                 className="w-full h-11 px-4 rounded-[10px] border border-white/15 bg-[#111A2A] hover:bg-[#172338] disabled:opacity-60 text-sm font-medium text-[#F7F9FF] inline-flex items-center justify-center gap-2.5 transition-colors"
               >
                 <RefreshCw className="w-4 h-4 text-[#7185FF]" />
@@ -446,13 +484,13 @@ export const AuthView: React.FC<AuthViewProps> = ({
             </div>
           )}
 
-          {/* Google Redirect Sign-In Button for Login & Signup */}
+          {/* Google Sign-In Button for Login & Signup */}
           {(mode === 'login' || mode === 'signup') && (
             <div className="space-y-4">
               <button
                 type="button"
                 disabled={busy}
-                onClick={handleGoogleRedirectSignIn}
+                onClick={handleGoogleSignIn}
                 aria-busy={googleLoading}
                 className="w-full h-11 px-4 rounded-[10px] border border-white/15 bg-[#111A2A] hover:bg-[#172338] disabled:opacity-60 text-sm font-medium text-[#F7F9FF] inline-flex items-center justify-center gap-3 transition-colors cursor-pointer disabled:cursor-not-allowed"
               >
@@ -480,7 +518,7 @@ export const AuthView: React.FC<AuthViewProps> = ({
                 )}
                 <span>
                   {googleLoading
-                    ? 'Redirecting to Google...'
+                    ? 'Connecting to Google...'
                     : mode === 'signup'
                       ? 'Continue with Google'
                       : 'Sign in with Google'}
