@@ -220,13 +220,15 @@ export async function enqueueOfflineAction(
     tx.onerror = () => reject(tx.error);
   });
 
-  // Register Background Sync API tag when supported by the browser
+  // Register Background Sync API tag when an active Service Worker registration exists
   try {
     if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
-      const reg = await navigator.serviceWorker.ready;
-      const syncMgr = (reg as unknown as { sync?: { register: (tag: string) => Promise<void> } }).sync;
-      if (syncMgr) {
-        await syncMgr.register(OFFLINE_SYNC_TAG);
+      const reg = await navigator.serviceWorker.getRegistration();
+      if (reg?.active) {
+        const syncMgr = (reg as unknown as { sync?: { register: (tag: string) => Promise<void> } }).sync;
+        if (syncMgr) {
+          await syncMgr.register(OFFLINE_SYNC_TAG);
+        }
       }
     }
   } catch {

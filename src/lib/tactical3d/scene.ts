@@ -273,7 +273,7 @@ export class Tactical3DSceneController {
   private disposed = false;
   private rafId: number | null = null;
   private timerId: number | null = null;
-  private clock = new THREE.Clock();
+  private timer = new THREE.Timer();
 
   private boundsCenter = { lat: 12.92, lng: 80.12 };
   private boundsSpan = 0.42;
@@ -281,6 +281,9 @@ export class Tactical3DSceneController {
   constructor(container: HTMLElement, callbacks: Tactical3DCallbacks) {
     this.container = container;
     this.callbacks = callbacks;
+    if (typeof document !== 'undefined') {
+      this.timer.connect(document);
+    }
 
     const width = Math.max(300, container.clientWidth);
     const height = Math.max(300, container.clientHeight);
@@ -298,7 +301,7 @@ export class Tactical3DSceneController {
     this.renderer.toneMappingExposure = 1.05;
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.shadowMap.enabled = !this.softwareGl;
-    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    this.renderer.shadowMap.type = THREE.PCFShadowMap;
     this.renderer.domElement.style.display = 'block';
     this.renderer.domElement.style.width = '100%';
     this.renderer.domElement.style.height = '100%';
@@ -310,9 +313,11 @@ export class Tactical3DSceneController {
     this.scene.fog = new THREE.FogExp2(bgHex, 0.0115);
 
     this.pmrem = new THREE.PMREMGenerator(this.renderer);
-    this.envRenderTarget = this.pmrem.fromScene(new RoomEnvironment(), 0.04);
+    const roomEnvironment = new RoomEnvironment();
+    this.envRenderTarget = this.pmrem.fromScene(roomEnvironment, 0.04);
+    roomEnvironment.dispose();
     this.scene.environment = this.envRenderTarget.texture;
-    (this.scene as any).environmentIntensity = 0.62;
+    this.scene.environmentIntensity = 0.62;
 
     this.camera = new THREE.PerspectiveCamera(44, width / height, 0.5, 220);
     this.camera.position.set(28, 22, 30);
@@ -340,6 +345,7 @@ export class Tactical3DSceneController {
       sun.shadow.camera.right = 38;
       sun.shadow.camera.top = 38;
       sun.shadow.camera.bottom = -38;
+      sun.shadow.radius = 2;
       sun.shadow.bias = -0.0005;
       sun.shadow.normalBias = 0.02;
     }
@@ -590,7 +596,8 @@ export class Tactical3DSceneController {
 
   private renderFrame = () => {
     if (this.disposed) return;
-    const elapsed = this.clock.getElapsedTime();
+    this.timer.update();
+    const elapsed = this.timer.getElapsed();
 
     // Gentle non-distracting mechanical motion (radar rotation & beacon head spin)
     const radar = this.commandTower.getObjectByName('radar-spinner');
@@ -615,7 +622,7 @@ export class Tactical3DSceneController {
     if (this.disposed) return;
     if (this.softwareGl) {
       this.renderer.getContext().finish();
-      this.timerId = window.setTimeout(this.renderFrame, 100);
+      this.timerId = window.setTimeout(() => this.renderFrame(), 100);
     } else {
       this.rafId = window.requestAnimationFrame(this.renderFrame);
     }
@@ -625,6 +632,7 @@ export class Tactical3DSceneController {
     this.disposed = true;
     if (this.rafId !== null) window.cancelAnimationFrame(this.rafId);
     if (this.timerId !== null) window.clearTimeout(this.timerId);
+    this.timer.dispose();
     this.resizeObserver.disconnect();
     this.renderer.domElement.removeEventListener('pointerdown', this.handlePointerDown);
     this.controls.dispose();
@@ -635,6 +643,7 @@ export class Tactical3DSceneController {
         mats.forEach((m) => m?.dispose());
       }
     });
+    this.scene.environment = null;
     this.envRenderTarget.dispose();
     this.pmrem.dispose();
     this.renderer.dispose();

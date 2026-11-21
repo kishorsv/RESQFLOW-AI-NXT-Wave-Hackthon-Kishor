@@ -42,7 +42,9 @@ export function OfflineSyncPanel({
   onClearLastResult,
 }: OfflineSyncPanelProps) {
   const [drawerOpen, setDrawerOpen] = useState(false);
-  const [swState, setSwState] = useState<'active' | 'registering' | 'unsupported'>('registering');
+  const [swState, setSwState] = useState<'active' | 'registering' | 'dev-disabled' | 'unsupported'>(
+    import.meta.env.DEV ? 'dev-disabled' : 'registering'
+  );
 
   useEffect(() => {
     if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) {
@@ -56,6 +58,8 @@ export function OfflineSyncPanel({
         if (!mounted) return;
         if (reg?.active) {
           setSwState('active');
+        } else if (import.meta.env.DEV) {
+          setSwState('dev-disabled');
         } else {
           setSwState('registering');
         }
@@ -255,6 +259,8 @@ export function OfflineSyncPanel({
                   <div className="mt-1 font-semibold font-mono text-[11px]">
                     {swState === 'active' ? (
                       <span className="text-emerald-600 dark:text-emerald-400">ACTIVE &amp; INTERCEPTING</span>
+                    ) : swState === 'dev-disabled' ? (
+                      <span className="text-cyan-600 dark:text-cyan-400">IDB SYNC (PROD SW)</span>
                     ) : swState === 'registering' ? (
                       <span className="text-cyan-600 dark:text-cyan-400">INITIALIZING</span>
                     ) : (

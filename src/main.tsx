@@ -5,8 +5,10 @@ import { ErrorBoundary } from './components/ErrorBoundary.tsx';
 import { isSimulatedOffline } from './lib/offlineQueue.ts';
 import './index.css';
 
-// Register RESQFLOW AI Service Worker (offline caching + persistent IndexedDB Background Sync)
-if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
+// Register RESQFLOW AI Service Worker in production builds
+// (offline caching + persistent IndexedDB Background Sync via /sw.js;
+// in development, IndexedDB queue & online/WebSocket auto-sync run directly without dev-sw.js)
+if (import.meta.env.PROD && typeof window !== 'undefined' && 'serviceWorker' in navigator) {
   registerSW({
     immediate: true,
     onRegisteredSW(_swUrl, registration) {
