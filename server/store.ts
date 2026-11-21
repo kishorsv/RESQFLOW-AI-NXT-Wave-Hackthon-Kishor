@@ -11,7 +11,10 @@ import type {
   Dispatch,
   Incident,
   IncidentReportRecord,
+  IncomingSupplyOrder,
   IntegrationHealth,
+  InventoryBatch,
+  InventoryCatalogItem,
   InventoryStock,
   Organization,
   PredictionRecord,
@@ -19,6 +22,7 @@ import type {
   ReliefRequest,
   RiskAssessment,
   StockMovement,
+  StockReservation,
   StructuredAIAgentOutput,
   SystemEvent,
   Vehicle,
@@ -56,8 +60,12 @@ export interface StoreState {
   predictions: PredictionRecord[];
   reliefRequests: ReliefRequest[];
   warehouses: Warehouse[];
+  inventoryCatalog: InventoryCatalogItem[];
   inventory: InventoryStock[];
+  inventoryBatches: InventoryBatch[];
   stockMovements: StockMovement[];
+  stockReservations: StockReservation[];
+  incomingSupplies: IncomingSupplyOrder[];
   allocations: Allocation[];
   vehicles: Vehicle[];
   dispatches: Dispatch[];
@@ -193,71 +201,268 @@ function createDefaultIntegrations(): IntegrationHealth[] {
 
 export function buildDemoDataset(): Pick<
   StoreState,
-  'incidents' | 'incidentReports' | 'reliefRequests' | 'warehouses' | 'inventory' | 'stockMovements' | 'vehicles' | 'allocations' | 'dispatches' | 'riskAssessments' | 'alerts' | 'predictions' | 'notifications'
+  | 'incidents'
+  | 'incidentReports'
+  | 'reliefRequests'
+  | 'warehouses'
+  | 'inventoryCatalog'
+  | 'inventory'
+  | 'inventoryBatches'
+  | 'stockMovements'
+  | 'stockReservations'
+  | 'incomingSupplies'
+  | 'vehicles'
+  | 'allocations'
+  | 'dispatches'
+  | 'riskAssessments'
+  | 'alerts'
+  | 'predictions'
+  | 'notifications'
 > {
   const now = Date.now();
   const ago = (mins: number) => new Date(now - mins * 60_000).toISOString();
+  const daysFromNow = (days: number) => new Date(now + days * 24 * 60 * 60_000).toISOString();
 
   const wh1: Warehouse = {
     id: 'demo-wh-1',
     name: 'Central Coastal Supply Hub (DEMO)',
+    warehouseType: 'central_hub',
     location: 'Port Logistics Park, Sector 4, Chennai',
     region: 'Tamil Nadu Coastal',
+    district: 'Chennai',
+    state: 'Tamil Nadu',
+    country: 'India',
     lat: 13.0827,
     lng: 80.2707,
     orgId: 'org-rapid-relief',
+    managerName: 'Vikram Sundaram',
     capacityUnits: 50000,
-    usedUnits: 31200,
+    usedUnits: 7210,
     status: 'operational',
     contact: '+91-44-5550-0101',
     operatingHours: '24/7 Emergency Operations',
     accessibility: 'high',
+    supportedResponseTypes: ['flood', 'flash_flood', 'cyclone', 'severe_storm', 'power_failure'],
+    active: true,
     lastVerified: ago(12),
     mode: 'demo',
+    createdAt: ago(4320),
     updatedAt: ago(12),
   };
 
   const wh2: Warehouse = {
     id: 'demo-wh-2',
     name: 'Inland Medical & Relief Depot (DEMO)',
+    warehouseType: 'medical_cold_chain',
     location: 'Sriperumbudur Industrial Corridor',
     region: 'Kancheepuram District',
+    district: 'Kancheepuram',
+    state: 'Tamil Nadu',
+    country: 'India',
     lat: 12.9675,
     lng: 79.9419,
     orgId: 'org-med-aid',
+    managerName: 'Dr. Kavitha Raman',
     capacityUnits: 35000,
-    usedUnits: 19400,
+    usedUnits: 3378,
     status: 'operational',
     contact: '+91-44-5550-0144',
     operatingHours: '24/7 Emergency Operations',
     accessibility: 'high',
+    supportedResponseTypes: ['flood', 'flash_flood', 'heatwave', 'power_failure', 'chemical_incident'],
+    active: true,
     lastVerified: ago(25),
     mode: 'demo',
+    createdAt: ago(4320),
     updatedAt: ago(25),
   };
 
   const wh3: Warehouse = {
     id: 'demo-wh-3',
     name: 'South Basin Forward Staging (DEMO)',
+    warehouseType: 'forward_staging',
     location: 'Chengalpattu Highway Depot',
     region: 'Chengalpattu Basin',
+    district: 'Chengalpattu',
+    state: 'Tamil Nadu',
+    country: 'India',
     lat: 12.6921,
     lng: 79.9765,
     orgId: 'org-civic-ngo',
+    managerName: 'Suresh Natarajan',
     capacityUnits: 18000,
-    usedUnits: 8100,
+    usedUnits: 700,
     status: 'limited',
     contact: '+91-44-5550-0199',
     operatingHours: '06:00–22:00 (Flood Access Caution)',
     accessibility: 'moderate',
+    supportedResponseTypes: ['flood', 'landslide', 'cyclone'],
+    active: true,
     lastVerified: ago(45),
     mode: 'demo',
+    createdAt: ago(2880),
     updatedAt: ago(45),
   };
+
+  const inventoryCatalog: InventoryCatalogItem[] = [
+    {
+      id: 'demo-cat-1',
+      sku: 'WTR-20L-001',
+      name: 'Potable Drinking Water Packs (20L)',
+      category: 'drinking_water',
+      categoryGroup: 'Water & Hydration',
+      description: 'Sealed food-grade 20L potable drinking water jerrycans and purification sachets.',
+      unit: 'packs',
+      minStock: 1000,
+      criticalStock: 400,
+      reorderQty: 1500,
+      storageRequirements: 'Cool, shaded pallet racking',
+      expiryTracking: true,
+      supplier: 'AquaSafe Humanitarian Supply (DEMO)',
+      active: true,
+      mode: 'demo',
+      createdAt: ago(4320),
+      updatedAt: ago(30),
+    },
+    {
+      id: 'demo-cat-2',
+      sku: 'FOD-RTR-002',
+      name: 'Ready-to-Eat High-Energy Ration Kits',
+      category: 'food',
+      categoryGroup: 'Food & Nutrition',
+      description: '72-hour family nutrition pack with fortified grains, dry rations, and infant nutrition.',
+      unit: 'kits',
+      minStock: 800,
+      criticalStock: 350,
+      reorderQty: 1200,
+      storageRequirements: 'Dry climate-controlled bay (<28°C)',
+      expiryTracking: true,
+      supplier: 'NutriRelief Foods Ltd (DEMO)',
+      active: true,
+      mode: 'demo',
+      createdAt: ago(4320),
+      updatedAt: ago(30),
+    },
+    {
+      id: 'demo-cat-3',
+      sku: 'MED-TRM-003',
+      name: 'Emergency Trauma & First-Aid Kits',
+      category: 'medical_kits',
+      categoryGroup: 'Medical & Healthcare',
+      description: 'Field trauma dressings, ORS packets, antiseptics, and primary triage supplies.',
+      unit: 'kits',
+      minStock: 200,
+      criticalStock: 100,
+      reorderQty: 300,
+      storageRequirements: 'Temperature-controlled medical vault (15–25°C)',
+      expiryTracking: true,
+      supplier: 'DirectMed Pharma Logistics (DEMO)',
+      active: true,
+      mode: 'demo',
+      createdAt: ago(4320),
+      updatedAt: ago(30),
+    },
+    {
+      id: 'demo-cat-4',
+      sku: 'PWR-GEN-006',
+      name: 'Portable 5kW Relief Generators',
+      category: 'power_equipment',
+      categoryGroup: 'Infrastructure & Utilities',
+      description: 'Dual-fuel portable emergency generators for shelters and cold-chain clinics.',
+      unit: 'units',
+      minStock: 15,
+      criticalStock: 6,
+      reorderQty: 12,
+      storageRequirements: 'Ventilated equipment bay; fuel stored separately',
+      expiryTracking: false,
+      supplier: 'GridShield Power Systems (DEMO)',
+      active: true,
+      mode: 'demo',
+      createdAt: ago(4320),
+      updatedAt: ago(30),
+    },
+    {
+      id: 'demo-cat-5',
+      sku: 'SHL-TNT-007',
+      name: 'All-Weather Family Relief Tents',
+      category: 'shelter',
+      categoryGroup: 'Shelter & Protection',
+      description: 'Waterproof 6-person rapid-deploy shelter tents with tarpaulin groundsheets.',
+      unit: 'tents',
+      minStock: 150,
+      criticalStock: 75,
+      reorderQty: 200,
+      storageRequirements: 'Elevated dry warehouse shelving',
+      expiryTracking: false,
+      supplier: 'ShelterCore Relief Fabrics (DEMO)',
+      active: true,
+      mode: 'demo',
+      createdAt: ago(4320),
+      updatedAt: ago(30),
+    },
+    {
+      id: 'demo-cat-6',
+      sku: 'HYG-KIT-008',
+      name: 'Sanitation & Water Purification Kits',
+      category: 'hygiene_kits',
+      categoryGroup: 'Water & Hydration',
+      description: 'Chlorine water purification tablets, soap, and family hygiene kits.',
+      unit: 'kits',
+      minStock: 200,
+      criticalStock: 100,
+      reorderQty: 300,
+      storageRequirements: 'Dry chemical-safe shelving',
+      expiryTracking: true,
+      supplier: 'CivicWash Supplies (DEMO)',
+      active: true,
+      mode: 'demo',
+      createdAt: ago(4320),
+      updatedAt: ago(30),
+    },
+    {
+      id: 'demo-cat-7',
+      sku: 'CLH-KIT-009',
+      name: 'Emergency Clothing & Raincoat Kits',
+      category: 'clothing',
+      categoryGroup: 'Clothing',
+      description: 'Waterproof raincoats, thermal blankets, and protective footwear sets.',
+      unit: 'kits',
+      minStock: 250,
+      criticalStock: 100,
+      reorderQty: 400,
+      storageRequirements: 'Dry textile storage',
+      expiryTracking: false,
+      supplier: 'CivicWear Relief Co-op (DEMO)',
+      active: true,
+      mode: 'demo',
+      createdAt: ago(4320),
+      updatedAt: ago(30),
+    },
+    {
+      id: 'demo-cat-8',
+      sku: 'RSC-LJK-010',
+      name: 'Swift-Water Life Jackets & Rescue Kits',
+      category: 'rescue_equipment',
+      categoryGroup: 'Rescue Equipment',
+      description: 'High-buoyancy life jackets, throw-ropes, and waterproof LED floodlights.',
+      unit: 'kits',
+      minStock: 120,
+      criticalStock: 50,
+      reorderQty: 150,
+      storageRequirements: 'Rapid-load rescue bay',
+      expiryTracking: false,
+      supplier: 'AeroMarine Rescue Gear (DEMO)',
+      active: true,
+      mode: 'demo',
+      createdAt: ago(4320),
+      updatedAt: ago(30),
+    },
+  ];
 
   const inventory: InventoryStock[] = [
     {
       id: 'demo-inv-1',
+      itemId: 'demo-cat-1',
       warehouseId: wh1.id,
       sku: 'WTR-20L-001',
       itemName: 'Potable Drinking Water Packs (20L)',
@@ -270,13 +475,16 @@ export function buildDemoDataset(): Pick<
       damagedQty: 15,
       expiredQty: 0,
       minStock: 1000,
+      criticalStock: 400,
       reorderThreshold: 1500,
+      stockStatus: 'NORMAL',
       version: 1,
       mode: 'demo',
       updatedAt: ago(10),
     },
     {
       id: 'demo-inv-2',
+      itemId: 'demo-cat-2',
       warehouseId: wh1.id,
       sku: 'FOD-RTR-002',
       itemName: 'Ready-to-Eat High-Energy Ration Kits',
@@ -289,13 +497,16 @@ export function buildDemoDataset(): Pick<
       damagedQty: 0,
       expiredQty: 0,
       minStock: 800,
+      criticalStock: 350,
       reorderThreshold: 1200,
+      stockStatus: 'NORMAL',
       version: 1,
       mode: 'demo',
       updatedAt: ago(10),
     },
     {
       id: 'demo-inv-3',
+      itemId: 'demo-cat-3',
       warehouseId: wh1.id,
       sku: 'MED-TRM-003',
       itemName: 'Emergency Trauma & First-Aid Kits',
@@ -308,13 +519,16 @@ export function buildDemoDataset(): Pick<
       damagedQty: 2,
       expiredQty: 0,
       minStock: 200,
+      criticalStock: 100,
       reorderThreshold: 300,
+      stockStatus: 'LOW',
       version: 1,
       mode: 'demo',
       updatedAt: ago(18),
     },
     {
       id: 'demo-inv-4',
+      itemId: 'demo-cat-3',
       warehouseId: wh2.id,
       sku: 'MED-TRM-003',
       itemName: 'Emergency Trauma & First-Aid Kits',
@@ -327,13 +541,16 @@ export function buildDemoDataset(): Pick<
       damagedQty: 0,
       expiredQty: 0,
       minStock: 250,
+      criticalStock: 120,
       reorderThreshold: 400,
+      stockStatus: 'NORMAL',
       version: 1,
       mode: 'demo',
       updatedAt: ago(22),
     },
     {
       id: 'demo-inv-5',
+      itemId: 'demo-cat-1',
       warehouseId: wh2.id,
       sku: 'WTR-20L-001',
       itemName: 'Potable Drinking Water Packs (20L)',
@@ -346,13 +563,16 @@ export function buildDemoDataset(): Pick<
       damagedQty: 0,
       expiredQty: 0,
       minStock: 700,
+      criticalStock: 300,
       reorderThreshold: 1100,
+      stockStatus: 'NORMAL',
       version: 1,
       mode: 'demo',
       updatedAt: ago(22),
     },
     {
       id: 'demo-inv-6',
+      itemId: 'demo-cat-4',
       warehouseId: wh2.id,
       sku: 'PWR-GEN-006',
       itemName: 'Portable 5kW Relief Generators',
@@ -365,13 +585,16 @@ export function buildDemoDataset(): Pick<
       damagedQty: 1,
       expiredQty: 0,
       minStock: 15,
+      criticalStock: 6,
       reorderThreshold: 22,
+      stockStatus: 'NORMAL',
       version: 1,
       mode: 'demo',
       updatedAt: ago(30),
     },
     {
       id: 'demo-inv-7',
+      itemId: 'demo-cat-5',
       warehouseId: wh3.id,
       sku: 'SHL-TNT-007',
       itemName: 'All-Weather Family Relief Tents',
@@ -384,13 +607,16 @@ export function buildDemoDataset(): Pick<
       damagedQty: 4,
       expiredQty: 0,
       minStock: 150,
+      criticalStock: 75,
       reorderThreshold: 250,
+      stockStatus: 'NORMAL',
       version: 1,
       mode: 'demo',
       updatedAt: ago(40),
     },
     {
       id: 'demo-inv-8',
+      itemId: 'demo-cat-6',
       warehouseId: wh3.id,
       sku: 'HYG-KIT-008',
       itemName: 'Sanitation & Water Purification Kits',
@@ -403,10 +629,168 @@ export function buildDemoDataset(): Pick<
       damagedQty: 0,
       expiredQty: 0,
       minStock: 200,
+      criticalStock: 100,
       reorderThreshold: 300,
+      stockStatus: 'CRITICAL',
       version: 1,
       mode: 'demo',
       updatedAt: ago(35),
+    },
+  ];
+
+  const inventoryBatches: InventoryBatch[] = [
+    {
+      id: 'demo-batch-1',
+      stockId: 'demo-inv-3',
+      warehouseId: wh1.id,
+      itemId: 'demo-cat-3',
+      sku: 'MED-TRM-003',
+      itemName: 'Emergency Trauma & First-Aid Kits',
+      lotNumber: 'LOT-MED-2026-09A',
+      quantity: 45,
+      receivedDate: ago(14400),
+      expiryDate: daysFromNow(5),
+      qualityStatus: 'good',
+      storageRequirements: '15–25°C controlled medical vault',
+      batchLocation: 'Bay M2 / Rack 1',
+      mode: 'demo',
+      createdAt: ago(14400),
+      updatedAt: ago(30),
+    },
+    {
+      id: 'demo-batch-2',
+      stockId: 'demo-inv-2',
+      warehouseId: wh1.id,
+      itemId: 'demo-cat-2',
+      sku: 'FOD-RTR-002',
+      itemName: 'Ready-to-Eat High-Energy Ration Kits',
+      lotNumber: 'LOT-FOD-2026-11B',
+      quantity: 450,
+      receivedDate: ago(7200),
+      expiryDate: daysFromNow(22),
+      qualityStatus: 'good',
+      storageRequirements: 'Dry climate-controlled bay (<28°C)',
+      batchLocation: 'Bay F1 / Pallet 14',
+      mode: 'demo',
+      createdAt: ago(7200),
+      updatedAt: ago(30),
+    },
+    {
+      id: 'demo-batch-3',
+      stockId: 'demo-inv-6',
+      warehouseId: wh2.id,
+      itemId: 'demo-cat-4',
+      sku: 'PWR-GEN-006',
+      itemName: 'Portable 5kW Relief Generators',
+      lotNumber: 'LOT-GEN-2026-01',
+      quantity: 28,
+      receivedDate: ago(28800),
+      expiryDate: null,
+      qualityStatus: 'good',
+      storageRequirements: 'Ventilated equipment bay',
+      batchLocation: 'Equipment Floor A',
+      mode: 'demo',
+      createdAt: ago(28800),
+      updatedAt: ago(30),
+    },
+  ];
+
+  const stockReservations: StockReservation[] = [
+    {
+      id: 'demo-res-1',
+      requestId: 'demo-req-1',
+      incidentId: 'demo-inc-1',
+      warehouseId: wh1.id,
+      warehouseName: wh1.name,
+      stockId: 'demo-inv-1',
+      itemId: 'demo-cat-1',
+      sku: 'WTR-20L-001',
+      itemName: 'Potable Drinking Water Packs (20L)',
+      category: 'drinking_water',
+      unit: 'packs',
+      requestedQty: 600,
+      reservedQty: 600,
+      status: 'Reserved',
+      expiresAt: daysFromNow(1),
+      orgId: 'org-rapid-relief',
+      reservedBy: 'Logistics Command (DEMO)',
+      notes: 'Held for Velachery Shelter rapid water convoy',
+      auditHistory: [
+        {
+          timestamp: ago(45),
+          actor: 'Logistics Command (DEMO)',
+          action: 'reservation.created',
+          detail: 'Reserved 600 packs against demo-req-1',
+        },
+      ],
+      mode: 'demo',
+      createdAt: ago(45),
+      updatedAt: ago(45),
+    },
+  ];
+
+  const incomingSupplies: IncomingSupplyOrder[] = [
+    {
+      id: 'demo-sup-1',
+      supplier: 'DirectMed Pharma Logistics (DEMO)',
+      warehouseId: wh1.id,
+      warehouseName: wh1.name,
+      trackingReference: 'TRK-DM-2026-8841',
+      expectedArrival: daysFromNow(1),
+      actualArrival: null,
+      status: 'In Transit',
+      verificationStatus: 'unverified',
+      items: [
+        {
+          itemId: 'demo-cat-3',
+          sku: 'MED-TRM-003',
+          itemName: 'Emergency Trauma & First-Aid Kits',
+          category: 'medical_kits',
+          unit: 'kits',
+          orderedQty: 300,
+          receivedQty: 0,
+          damagedQty: 0,
+          lotNumber: 'LOT-MED-2027-01C',
+          expiryDate: daysFromNow(240),
+        },
+      ],
+      orgId: 'org-med-aid',
+      createdBy: 'Procurement Desk (DEMO)',
+      verifiedBy: null,
+      mode: 'demo',
+      createdAt: ago(180),
+      updatedAt: ago(60),
+    },
+    {
+      id: 'demo-sup-2',
+      supplier: 'CivicWash Supplies (DEMO)',
+      warehouseId: wh3.id,
+      warehouseName: wh3.name,
+      trackingReference: 'TRK-CW-2026-4410',
+      expectedArrival: daysFromNow(2),
+      actualArrival: null,
+      status: 'Pending',
+      verificationStatus: 'unverified',
+      items: [
+        {
+          itemId: 'demo-cat-6',
+          sku: 'HYG-KIT-008',
+          itemName: 'Sanitation & Water Purification Kits',
+          category: 'hygiene_kits',
+          unit: 'kits',
+          orderedQty: 250,
+          receivedQty: 0,
+          damagedQty: 0,
+          lotNumber: 'LOT-HYG-2027-02A',
+          expiryDate: daysFromNow(180),
+        },
+      ],
+      orgId: 'org-civic-ngo',
+      createdBy: 'Logistics Manager (DEMO)',
+      verifiedBy: null,
+      mode: 'demo',
+      createdAt: ago(120),
+      updatedAt: ago(120),
     },
   ];
 
@@ -895,8 +1279,12 @@ export function buildDemoDataset(): Pick<
     incidentReports,
     reliefRequests: [req1, req2],
     warehouses: [wh1, wh2, wh3],
+    inventoryCatalog,
     inventory,
+    inventoryBatches,
     stockMovements,
+    stockReservations,
+    incomingSupplies,
     vehicles,
     allocations: [],
     dispatches,
@@ -921,8 +1309,12 @@ function createInitialState(): StoreState {
     predictions: [...demo.predictions],
     reliefRequests: [...demo.reliefRequests],
     warehouses: [...demo.warehouses],
+    inventoryCatalog: [...demo.inventoryCatalog],
     inventory: [...demo.inventory],
+    inventoryBatches: [...demo.inventoryBatches],
     stockMovements: [...demo.stockMovements],
+    stockReservations: [...demo.stockReservations],
+    incomingSupplies: [...demo.incomingSupplies],
     allocations: [...demo.allocations],
     vehicles: [...demo.vehicles],
     dispatches: [...demo.dispatches],
@@ -973,17 +1365,30 @@ class PersistentStore {
           if (!parsed.offlineIdempotency || typeof parsed.offlineIdempotency !== 'object') {
             parsed.offlineIdempotency = {};
           }
+          const demoDefaults = buildDemoDataset();
           if (!Array.isArray(parsed.alerts)) {
-            parsed.alerts = buildDemoDataset().alerts;
+            parsed.alerts = demoDefaults.alerts;
           }
           if (!Array.isArray(parsed.aiRiskAnalyses)) {
             parsed.aiRiskAnalyses = [];
           }
           if (!Array.isArray(parsed.incidentReports)) {
-            parsed.incidentReports = buildDemoDataset().incidentReports;
+            parsed.incidentReports = demoDefaults.incidentReports;
           }
           if (!Array.isArray(parsed.reassessmentJobs)) {
             parsed.reassessmentJobs = [];
+          }
+          if (!Array.isArray(parsed.inventoryCatalog)) {
+            parsed.inventoryCatalog = demoDefaults.inventoryCatalog;
+          }
+          if (!Array.isArray(parsed.inventoryBatches)) {
+            parsed.inventoryBatches = demoDefaults.inventoryBatches;
+          }
+          if (!Array.isArray(parsed.stockReservations)) {
+            parsed.stockReservations = demoDefaults.stockReservations;
+          }
+          if (!Array.isArray(parsed.incomingSupplies)) {
+            parsed.incomingSupplies = demoDefaults.incomingSupplies;
           }
           if (!parsed.settings.riskWeights) {
             parsed.settings.riskWeights = { ...DEFAULT_RISK_WEIGHTS };
@@ -1090,6 +1495,10 @@ class PersistentStore {
       dedupKey: input.dedupKey,
       incidentId: input.incidentId,
       incidentTitle: input.incidentTitle,
+      warehouseId: input.warehouseId,
+      warehouseName: input.warehouseName,
+      itemId: input.itemId,
+      itemName: input.itemName,
       alertType: input.alertType,
       severity: input.severity,
       status: 'ACTIVE',
@@ -1124,8 +1533,8 @@ class PersistentStore {
       severity: record.severity,
       title: record.title,
       message: record.message,
-      entityType: record.incidentId ? 'incident' : 'alert',
-      entityId: record.incidentId || record.id,
+      entityType: record.incidentId ? 'incident' : record.warehouseId ? 'warehouse' : 'alert',
+      entityId: record.incidentId || record.warehouseId || record.id,
       channel: 'in_app',
       mode: record.mode,
     });
@@ -1167,8 +1576,12 @@ class PersistentStore {
     this.state.incidentReports = [...keepOp(this.state.incidentReports), ...demo.incidentReports];
     this.state.reliefRequests = [...keepOp(this.state.reliefRequests), ...demo.reliefRequests];
     this.state.warehouses = [...keepOp(this.state.warehouses), ...demo.warehouses];
+    this.state.inventoryCatalog = [...keepOp(this.state.inventoryCatalog), ...demo.inventoryCatalog];
     this.state.inventory = [...keepOp(this.state.inventory), ...demo.inventory];
+    this.state.inventoryBatches = [...keepOp(this.state.inventoryBatches), ...demo.inventoryBatches];
     this.state.stockMovements = [...keepOp(this.state.stockMovements), ...demo.stockMovements];
+    this.state.stockReservations = [...keepOp(this.state.stockReservations), ...demo.stockReservations];
+    this.state.incomingSupplies = [...keepOp(this.state.incomingSupplies), ...demo.incomingSupplies];
     this.state.vehicles = [...keepOp(this.state.vehicles), ...demo.vehicles];
     this.state.allocations = [...keepOp(this.state.allocations), ...demo.allocations];
     this.state.dispatches = [...keepOp(this.state.dispatches), ...demo.dispatches];

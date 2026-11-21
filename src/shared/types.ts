@@ -64,7 +64,24 @@ export type ResourceCategory =
   | 'transportation'
   | 'other';
 
-export type WarehouseStatus = 'operational' | 'limited' | 'temporarily_closed' | 'unknown';
+export type WarehouseStatus =
+  | 'operational'
+  | 'limited'
+  | 'temporarily_closed'
+  | 'temporarily_unavailable'
+  | 'closed'
+  | 'under_maintenance'
+  | 'unknown';
+
+export type WarehouseType =
+  | 'central_hub'
+  | 'regional_depot'
+  | 'medical_cold_chain'
+  | 'forward_staging'
+  | 'mobile_unit'
+  | 'ngo_partner';
+
+export type StockAlertLevel = 'NORMAL' | 'LOW' | 'CRITICAL' | 'OUT_OF_STOCK';
 
 export type MovementType =
   | 'inbound'
@@ -75,6 +92,7 @@ export type MovementType =
   | 'adjustment'
   | 'damage'
   | 'expiry'
+  | 'return'
   | 'reconciliation';
 
 export type VehicleStatus =
@@ -332,7 +350,22 @@ export interface AlertRecord {
     | 'incident_severity_increased'
     | 'weather_provider_degraded'
     | 'incomplete_risk_assessment'
-    | 'manual_verification_required';
+    | 'manual_verification_required'
+    | 'inventory_low_stock'
+    | 'inventory_critical_stock'
+    | 'inventory_out_of_stock'
+    | 'new_relief_request'
+    | 'unfulfilled_demand'
+    | 'reservation_conflict'
+    | 'inventory_expiring_supply'
+    | 'inventory_expired_supply'
+    | 'incoming_supply_delayed'
+    | 'warehouse_unavailable'
+    | 'stock_discrepancy';
+  warehouseId?: string;
+  warehouseName?: string;
+  itemId?: string;
+  itemName?: string;
   severity: 'info' | 'warning' | 'high' | 'critical';
   status: AlertStatus;
   title: string;
@@ -433,6 +466,7 @@ export interface ReliefRequest {
   id: string;
   incidentId: string;
   orgId: string;
+  requestingOrg?: string;
   requesterRole: UserRole;
   requesterName: string;
   contactMasked: string;
@@ -443,10 +477,12 @@ export interface ReliefRequest {
   familiesAffected: number;
   vulnerableGroups: string[];
   urgency: Severity;
+  deliveryDeadline?: string | null;
   items: RequestItem[];
   notes: string;
   status: ReliefStatus;
   verificationStatus: 'unverified' | 'verified';
+  fulfillmentStatus?: 'unfulfilled' | 'partially_fulfilled' | 'fulfilled';
   priorityScore: number;
   priorityCategory: Severity;
   priorityBreakdown: PriorityBreakdown;
@@ -459,24 +495,80 @@ export interface ReliefRequest {
 export interface Warehouse {
   id: string;
   name: string;
+  warehouseType?: WarehouseType;
   location: string;
   region: string;
+  district?: string;
+  state?: string;
+  country?: string;
   lat: number;
   lng: number;
   orgId: string;
+  managerName?: string;
   capacityUnits: number;
   usedUnits: number;
   status: WarehouseStatus;
   contact: string;
   operatingHours: string;
   accessibility: 'high' | 'moderate' | 'restricted';
+  supportedResponseTypes?: IncidentType[];
+  active?: boolean;
   lastVerified: string;
   mode: DataMode;
+  createdAt?: string;
+  updatedAt: string;
+}
+
+export interface InventoryCatalogItem {
+  id: string;
+  sku: string;
+  name: string;
+  category: ResourceCategory;
+  categoryGroup:
+    | 'Food & Nutrition'
+    | 'Water & Hydration'
+    | 'Medical & Healthcare'
+    | 'Shelter & Protection'
+    | 'Clothing'
+    | 'Rescue Equipment'
+    | 'Infrastructure & Utilities'
+    | 'Other';
+  description: string;
+  unit: string;
+  minStock: number;
+  criticalStock: number;
+  reorderQty: number;
+  storageRequirements: string;
+  expiryTracking: boolean;
+  supplier: string;
+  active: boolean;
+  mode: DataMode;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface InventoryBatch {
+  id: string;
+  stockId: string;
+  warehouseId: string;
+  itemId?: string;
+  sku: string;
+  itemName: string;
+  lotNumber: string;
+  quantity: number;
+  receivedDate: string;
+  expiryDate: string | null;
+  qualityStatus: 'good' | 'quarantined' | 'damaged' | 'expired';
+  storageRequirements: string;
+  batchLocation: string;
+  mode: DataMode;
+  createdAt: string;
   updatedAt: string;
 }
 
 export interface InventoryStock {
   id: string;
+  itemId?: string;
   warehouseId: string;
   sku: string;
   itemName: string;
@@ -489,7 +581,9 @@ export interface InventoryStock {
   damagedQty: number;
   expiredQty: number;
   minStock: number;
+  criticalStock?: number;
   reorderThreshold: number;
+  stockStatus?: StockAlertLevel;
   version: number;
   mode: DataMode;
   updatedAt: string;
@@ -499,6 +593,7 @@ export interface StockMovement {
   id: string;
   idempotencyKey?: string;
   stockId: string;
+  itemId?: string;
   warehouseId: string;
   itemName: string;
   type: MovementType;
@@ -509,8 +604,125 @@ export interface StockMovement {
   referenceId?: string;
   actor: string;
   role: UserRole;
+  orgId?: string;
   mode: DataMode;
   createdAt: string;
+}
+
+export type ReservationStatus =
+  | 'Requested'
+  | 'Reserved'
+  | 'Partially Reserved'
+  | 'Allocated'
+  | 'Dispatched'
+  | 'Delivered'
+  | 'Reservation Released'
+  | 'Expired'
+  | 'Cancelled';
+
+export interface StockReservation {
+  id: string;
+  requestId?: string | null;
+  incidentId?: string | null;
+  warehouseId: string;
+  warehouseName: string;
+  stockId: string;
+  itemId?: string;
+  sku: string;
+  itemName: string;
+  category: ResourceCategory;
+  unit: string;
+  requestedQty: number;
+  reservedQty: number;
+  status: ReservationStatus;
+  expiresAt: string;
+  orgId: string;
+  reservedBy: string;
+  notes?: string;
+  auditHistory: { timestamp: string; actor: string; action: string; detail: string }[];
+  mode: DataMode;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type IncomingSupplyStatus =
+  | 'Pending'
+  | 'Approved'
+  | 'In Transit'
+  | 'Partially Received'
+  | 'Received'
+  | 'Verified'
+  | 'Delayed'
+  | 'Cancelled';
+
+export interface IncomingSupplyItem {
+  itemId?: string;
+  sku: string;
+  itemName: string;
+  category: ResourceCategory;
+  unit: string;
+  orderedQty: number;
+  receivedQty: number;
+  damagedQty: number;
+  lotNumber?: string;
+  expiryDate?: string | null;
+}
+
+export interface IncomingSupplyOrder {
+  id: string;
+  supplier: string;
+  warehouseId: string;
+  warehouseName: string;
+  trackingReference: string;
+  expectedArrival: string;
+  actualArrival: string | null;
+  status: IncomingSupplyStatus;
+  verificationStatus: 'unverified' | 'verified' | 'discrepancy';
+  items: IncomingSupplyItem[];
+  discrepancyNotes?: string;
+  orgId: string;
+  createdBy: string;
+  verifiedBy?: string | null;
+  mode: DataMode;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ReplenishmentRecommendation {
+  stockId: string;
+  itemName: string;
+  sku: string;
+  category: ResourceCategory;
+  warehouseId: string;
+  warehouseName: string;
+  currentAvailable: number;
+  minThreshold: number;
+  criticalThreshold: number;
+  alertLevel: StockAlertLevel;
+  averageDailyDemand: number | null;
+  averageDemandLabel: string;
+  incomingSupplyQty: number;
+  recommendedReplenishmentQty: number;
+  reason: string;
+  priority: Severity;
+  timestamp: string;
+}
+
+export interface WarehouseMatchRecommendation {
+  warehouseId: string;
+  warehouseName: string;
+  warehouseStatus: WarehouseStatus;
+  accessibility: Warehouse['accessibility'];
+  resourceName: string;
+  category: ResourceCategory;
+  availableQty: number;
+  requestedQty: number;
+  fulfillableQty: number;
+  shortageQty: number;
+  estimatedDistanceKm: number | null;
+  score: number;
+  incompleteData: boolean;
+  reason: string;
 }
 
 export interface AllocationLineItem {

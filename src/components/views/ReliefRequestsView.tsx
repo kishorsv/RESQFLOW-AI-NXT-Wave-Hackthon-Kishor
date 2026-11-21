@@ -1,7 +1,14 @@
-import React, { useState } from 'react';
-import { ArrowRight, Calculator, Edit3, Plus, X } from 'lucide-react';
+import React, { useCallback, useEffect, useState } from 'react';
+import { ArrowRight, Calculator, CheckCircle2, Edit3, Plus, Warehouse as WarehouseIcon, X } from 'lucide-react';
 import { apiRequest } from '../../lib/api';
-import type { DataMode, Incident, ReliefRequest, ResourceCategory, Severity } from '../../shared/types';
+import type {
+  DataMode,
+  Incident,
+  ReliefRequest,
+  ResourceCategory,
+  Severity,
+  WarehouseMatchRecommendation,
+} from '../../shared/types';
 
 interface ReliefRequestsViewProps {
   mode: DataMode;
@@ -38,6 +45,35 @@ export const ReliefRequestsView: React.FC<ReliefRequestsViewProps> = ({
   const [overrideReason, setOverrideReason] = useState('');
   const [busy, setBusy] = useState<string | null>(null);
   const [msg, setMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const [demandSummary, setDemandSummary] = useState<{
+    totalDemand: number;
+    totalAvailableStock: number;
+    totalReservedStock: number;
+    totalShortage: number;
+    fulfillmentPercentage: number;
+    criticalUnmetDemand: number;
+  } | null>(null);
+  const [matchesByReq, setMatchesByReq] = useState<Record<string, WarehouseMatchRecommendation[]>>({});
+
+  const loadDemandSummary = useCallback(async () => {
+    try {
+      const data = await apiRequest<{
+        totalDemand: number;
+        totalAvailableStock: number;
+        totalReservedStock: number;
+        totalShortage: number;
+        fulfillmentPercentage: number;
+        criticalUnmetDemand: number;
+      }>(`/relief-requests/demand-summary?mode=${mode}`);
+      setDemandSummary(data);
+    } catch {
+      // ignore
+    }
+  }, [mode]);
+
+  useEffect(() => {
+    loadDemandSummary();
+  }, [loadDemandSummary, requests.length]);
 
   const [form, setForm] = useState({
     incidentId: incidents[0]?.id || '',
@@ -121,13 +157,41 @@ export const ReliefRequestsView: React.FC<ReliefRequestsViewProps> = ({
     }
   };
 
+  const handleVerifyRequest = async (requestId: string) => {
+    setBusy(requestId);
+    setMsg(null);
+    try {
+      await apiRequest(`/relief-requests/${requestId}/verify`, { method: 'POST' });
+      setMsg({ type: 'ok', text: 'Relief request verified.' });
+      onRefresh();
+    } catch (err) {
+      setMsg({ type: 'err', text: err instanceof Error ? err.message : 'Verification failed' });
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleMatchWarehouses = async (requestId: string) => {
+    setBusy(requestId);
+    setMsg(null);
+    try {
+      const res = await apiRequest<{ warehouseMatches: WarehouseMatchRecommendation[] }>(
+        `/relief-requests/${requestId}`
+      );
+      setMatchesByReq((prev) => ({ ...prev, [requestId]: res.warehouseMatches }));
+    } catch (err) {
+      setMsg({ type: 'err', text: err instanceof Error ? err.message : 'Warehouse matching failed' });
+    } finally {
+      setBusy(null);
+    }
+  };
+
   const handleRecommendAllocation = async (requestId: string) => {
     setBusy(requestId);
     setMsg(null);
     try {
-      await apiRequest('/allocations/recommend', {
+      await apiRequest(`/relief-requests/${requestId}/allocate`, {
         method: 'POST',
-        body: { requestId },
       });
       setMsg({ type: 'ok', text: 'Multi-warehouse allocation recommendation generated. Opening Allocation Center...' });
       onRefresh();
@@ -175,6 +239,48 @@ export const ReliefRequestsView: React.FC<ReliefRequestsViewProps> = ({
         </div>
       )}
 
+      {/* Phase 4 Emergency Demand vs. Supply Intelligence Strip */}
+      {demandSummary && (
+        <div className="grid grid-cols-2 md:grid-cols-6 gap-3 text-xs tabular-nums">
+          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/80 p-3">
+            <div className="text-slate-500">Total Demand</div>
+            <div className="text-lg font-bold font-mono text-slate-900 dark:text-white">
+              {demandSummary.totalDemand.toLocaleString()}
+            </div>
+          </div>
+          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/80 p-3">
+            <div className="text-slate-500">Available Stock</div>
+            <div className="text-lg font-bold font-mono text-emerald-600 dark:text-emerald-400">
+              {demandSummary.totalAvailableStock.toLocaleString()}
+            </div>
+          </div>
+          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/80 p-3">
+            <div className="text-slate-500">Reserved Stock</div>
+            <div className="text-lg font-bold font-mono text-cyan-600 dark:text-cyan-400">
+              {demandSummary.totalReservedStock.toLocaleString()}
+            </div>
+          </div>
+          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/80 p-3">
+            <div className="text-slate-500">Total Shortage</div>
+            <div className="text-lg font-bold font-mono text-red-600 dark:text-red-400">
+              {demandSummary.totalShortage.toLocaleString()}
+            </div>
+          </div>
+          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/80 p-3">
+            <div className="text-slate-500">Critical Unmet</div>
+            <div className="text-lg font-bold font-mono text-orange-600 dark:text-orange-400">
+              {demandSummary.criticalUnmetDemand.toLocaleString()}
+            </div>
+          </div>
+          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/80 p-3">
+            <div className="text-slate-500">Fulfillment Rate</div>
+            <div className="text-lg font-bold font-mono text-slate-900 dark:text-white">
+              {demandSummary.fulfillmentPercentage}%
+            </div>
+          </div>
+        </div>
+      )}
+
       <div className="space-y-4">
         {requests.map((req) => (
           <div
@@ -207,6 +313,26 @@ export const ReliefRequestsView: React.FC<ReliefRequestsViewProps> = ({
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
+                {req.verificationStatus !== 'verified' && (
+                  <button
+                    type="button"
+                    disabled={busy === req.id}
+                    onClick={() => handleVerifyRequest(req.id)}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-emerald-500/50 text-xs font-medium text-emerald-600 dark:text-emerald-400 hover:bg-emerald-500/10"
+                  >
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                    Verify
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={busy === req.id}
+                  onClick={() => handleMatchWarehouses(req.id)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-cyan-500/40 text-xs font-medium text-cyan-700 dark:text-cyan-300 hover:bg-cyan-500/10"
+                >
+                  <WarehouseIcon className="w-3.5 h-3.5" />
+                  Match Warehouses
+                </button>
                 <button
                   type="button"
                   onClick={() => {
@@ -271,6 +397,54 @@ export const ReliefRequestsView: React.FC<ReliefRequestsViewProps> = ({
                 </div>
               )}
             </div>
+
+            {/* Phase 4 Intelligent Warehouse Matching Output */}
+            {matchesByReq[req.id] && (
+              <div className="rounded-lg border border-cyan-500/30 bg-cyan-500/5 p-3 text-xs space-y-2">
+                <div className="flex items-center justify-between">
+                  <div className="font-semibold text-cyan-700 dark:text-cyan-300">
+                    Intelligent Warehouse Selection ({matchesByReq[req.id].length} operational candidate match(es))
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => onNavigate('inventory')}
+                    className="text-[11px] underline text-cyan-600 dark:text-cyan-400"
+                  >
+                    Open Reservations
+                  </button>
+                </div>
+                {matchesByReq[req.id].length === 0 ? (
+                  <div className="text-slate-500">
+                    No operational warehouses currently hold available stock matching this request.
+                  </div>
+                ) : (
+                  <div className="space-y-1.5 tabular-nums">
+                    {matchesByReq[req.id].slice(0, 6).map((m, idx) => (
+                      <div
+                        key={`${m.warehouseId}-${m.category}-${idx}`}
+                        className="p-2 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1"
+                      >
+                        <div>
+                          <div className="font-medium text-slate-900 dark:text-white">
+                            {m.warehouseName} · {m.resourceName}
+                          </div>
+                          <div className="text-[11px] text-slate-500">{m.reason}</div>
+                        </div>
+                        <div className="font-mono text-[11px] text-right shrink-0">
+                          <span className="text-emerald-600 dark:text-emerald-400 font-semibold">
+                            Fulfillable {m.fulfillableQty}/{m.requestedQty}
+                          </span>
+                          {m.shortageQty > 0 && (
+                            <span className="text-red-500"> · Shortage {m.shortageQty}</span>
+                          )}
+                          <span className="text-slate-400"> · Score {m.score}</span>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         ))}
         {requests.length === 0 && (

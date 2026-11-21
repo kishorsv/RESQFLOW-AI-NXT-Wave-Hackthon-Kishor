@@ -209,13 +209,37 @@ export default function App() {
     }
   }, [mode]);
 
+  // Targeted Phase 4 slice refresh so stock/warehouse real-time events do not refetch the entire dashboard
+  const refreshInventorySlice = useCallback(async () => {
+    try {
+      const [wh, inv, req, alrt, notif] = await Promise.all([
+        apiRequest<{ warehouses: Warehouse[] }>(`/warehouses?mode=${mode}`),
+        apiRequest<{ inventory: InventoryStock[]; movements: StockMovement[] }>(`/inventory?mode=${mode}`),
+        apiRequest<{ requests: ReliefRequest[] }>(`/relief-requests?mode=${mode}`),
+        apiRequest<{ alerts: AlertRecord[] }>(`/alerts?mode=${mode}`),
+        apiRequest<{ notifications: AppNotification[] }>(`/notifications?mode=${mode}`),
+      ]);
+      setWarehouses(wh.warehouses);
+      setInventory(inv.inventory);
+      setMovements(inv.movements);
+      setRequests(req.requests);
+      setAlerts(alrt.alerts);
+      setNotifications(notif.notifications);
+    } catch (err) {
+      console.error('Failed to refresh inventory real-time slice:', err);
+    }
+  }, [mode]);
+
   useEffect(() => {
     fetchAllData();
   }, [fetchAllData]);
 
-  // Real-time WebSocket event pipeline with automatic state refresh
+  // Real-time WebSocket event pipeline with targeted state refresh
   const { connectionState, recentEvents } = useRealtimeEvents((ev) => {
-    if (ev.mode === mode) {
+    if (ev.mode !== mode) return;
+    if (ev.event_type.startsWith('inventory.') || ev.event_type.startsWith('warehouse.')) {
+      refreshInventorySlice();
+    } else {
       fetchAllData();
     }
   });
@@ -519,9 +543,11 @@ export default function App() {
                 mode={mode}
                 incidents={incidents}
                 warehouses={warehouses}
+                inventory={inventory}
                 reliefRequests={requests}
                 dispatches={dispatches}
                 mapsQuotaExceeded={mapsQuotaExceeded}
+                onNavigate={setActiveView}
               />
             )}
             {activeView === 'tactical-3d' && (
@@ -557,6 +583,7 @@ export default function App() {
                 inventory={inventory}
                 movements={movements}
                 onRefresh={fetchAllData}
+                onNavigate={setActiveView}
               />
             )}
             {activeView === 'allocations' && (
@@ -595,7 +622,14 @@ export default function App() {
                 inventory={inventory}
               />
             )}
-            {activeView === 'analytics' && <AnalyticsView mode={mode} analytics={analytics} />}
+            {activeView === 'analytics' && (
+              <AnalyticsView
+                mode={mode}
+                analytics={analytics}
+                warehouses={warehouses}
+                onNavigate={setActiveView}
+              />
+            )}
             {activeView === 'notifications' && (
               <NotificationsView
                 mode={mode}

@@ -22,6 +22,7 @@ import type {
   DataMode,
   Dispatch,
   Incident,
+  InventoryStock,
   ReliefRequest,
   Warehouse,
   WeatherObservation,
@@ -31,9 +32,11 @@ interface EmergencyMapViewProps {
   mode: DataMode;
   incidents: Incident[];
   warehouses: Warehouse[];
+  inventory?: InventoryStock[];
   reliefRequests: ReliefRequest[];
   dispatches: Dispatch[];
   mapsQuotaExceeded: boolean;
+  onNavigate?: (view: string) => void;
 }
 
 const GOOGLE_MAPS_API_KEY = import.meta.env.VITE_GOOGLE_MAPS_API_KEY || '';
@@ -96,9 +99,11 @@ export const EmergencyMapView: React.FC<EmergencyMapViewProps> = ({
   mode,
   incidents,
   warehouses,
+  inventory = [],
   reliefRequests,
   dispatches,
   mapsQuotaExceeded,
+  onNavigate,
 }) => {
   const [layers, setLayers] = useState({
     incidents: true,
@@ -108,13 +113,14 @@ export const EmergencyMapView: React.FC<EmergencyMapViewProps> = ({
     routes: true,
   });
 
-  // Phase 3 Multi-Facet Map Filters
+  // Phase 3 Multi-Facet Map Filters + Phase 4 Inventory Resource Layer Filter
   const [typeFilter, setTypeFilter] = useState<string>('all');
   const [severityFilter, setSeverityFilter] = useState<string>('all');
   const [statusFilter, setStatusFilter] = useState<string>('all');
   const [verificationFilter, setVerificationFilter] = useState<string>('all');
   const [riskBandFilter, setRiskBandFilter] = useState<string>('all');
   const [dateWindow, setDateWindow] = useState<'all' | '24h' | '7d'>('all');
+  const [resourceFilter, setResourceFilter] = useState<string>('all');
 
   const [selected, setSelected] = useState<SelectedMarker>(null);
   const [weather, setWeather] = useState<WeatherObservation | null>(null);
@@ -151,10 +157,30 @@ export const EmergencyMapView: React.FC<EmergencyMapViewProps> = ({
     [incidents]
   );
 
-  const validWarehouses = useMemo(
-    () => warehouses.filter((w) => isValidCoord(w.lat, w.lng)),
-    [warehouses]
-  );
+  const validWarehouses = useMemo(() => {
+    return warehouses.filter((w) => {
+      if (!isValidCoord(w.lat, w.lng)) return false;
+      if (resourceFilter !== 'all') {
+        const hasStock = inventory.some(
+          (i) => i.warehouseId === w.id && i.category === resourceFilter && i.availableQty > 0
+        );
+        if (!hasStock) return false;
+      }
+      return true;
+    });
+  }, [warehouses, inventory, resourceFilter]);
+
+  const warehouseInventoryMeta = useMemo(() => {
+    const map = new Map<string, { items: InventoryStock[]; criticalCount: number; lowCount: number; totalAvailable: number }>();
+    for (const w of warehouses) {
+      const items = inventory.filter((i) => i.warehouseId === w.id);
+      const criticalCount = items.filter((i) => i.stockStatus === 'CRITICAL' || i.stockStatus === 'OUT_OF_STOCK').length;
+      const lowCount = items.filter((i) => i.stockStatus === 'LOW').length;
+      const totalAvailable = items.reduce((s, i) => s + i.availableQty, 0);
+      map.set(w.id, { items, criticalCount, lowCount, totalAvailable });
+    }
+    return map;
+  }, [warehouses, inventory]);
 
   const validRequests = useMemo(
     () => reliefRequests.filter((r) => isValidCoord(r.lat, r.lng)),
@@ -305,12 +331,28 @@ export const EmergencyMapView: React.FC<EmergencyMapViewProps> = ({
           <option value="24h">Last 24 Hours</option>
           <option value="7d">Last 7 Days</option>
         </select>
+        <select
+          value={resourceFilter}
+          onChange={(e) => setResourceFilter(e.target.value)}
+          className="px-2.5 py-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/5 text-slate-800 dark:text-slate-200"
+          title="Filter warehouses carrying available stock of this resource"
+        >
+          <option value="all">Warehouse Resource: All</option>
+          <option value="drinking_water">Has Water &amp; Hydration</option>
+          <option value="food">Has Food &amp; Nutrition</option>
+          <option value="medical_kits">Has Medical Kits</option>
+          <option value="shelter">Has Shelter &amp; Tents</option>
+          <option value="hygiene_kits">Has Purification &amp; Hygiene</option>
+          <option value="power_equipment">Has Power Generators</option>
+          <option value="rescue_equipment">Has Rescue Gear</option>
+        </select>
         {(typeFilter !== 'all' ||
           severityFilter !== 'all' ||
           statusFilter !== 'all' ||
           verificationFilter !== 'all' ||
           riskBandFilter !== 'all' ||
-          dateWindow !== 'all') && (
+          dateWindow !== 'all' ||
+          resourceFilter !== 'all') && (
           <button
             type="button"
             onClick={() => {
@@ -320,6 +362,7 @@ export const EmergencyMapView: React.FC<EmergencyMapViewProps> = ({
               setVerificationFilter('all');
               setRiskBandFilter('all');
               setDateWindow('all');
+              setResourceFilter('all');
             }}
             className="px-2.5 py-1.5 rounded-lg border border-cyan-500/40 text-cyan-600 dark:text-cyan-400 hover:bg-cyan-500/10"
           >
@@ -377,18 +420,29 @@ export const EmergencyMapView: React.FC<EmergencyMapViewProps> = ({
                   ))}
 
                 {layers.warehouses &&
-                  validWarehouses.map((wh) => (
-                    <AdvancedMarker
-                      key={wh.id}
-                      position={{ lat: wh.lat, lng: wh.lng }}
-                      title={wh.name}
-                      onClick={() => setSelected({ kind: 'warehouse', item: wh })}
-                    >
-                      <div className="w-7 h-7 rounded-md border-2 border-white shadow-lg bg-emerald-600 text-white flex items-center justify-center">
-                        <WarehouseIcon className="w-3.5 h-3.5" />
-                      </div>
-                    </AdvancedMarker>
-                  ))}
+                  validWarehouses.map((wh) => {
+                    const meta = warehouseInventoryMeta.get(wh.id);
+                    const markerBg =
+                      wh.status === 'closed' || wh.status === 'temporarily_unavailable' || (meta?.criticalCount ?? 0) > 0
+                        ? 'bg-red-600'
+                        : wh.status === 'limited' || (meta?.lowCount ?? 0) > 0
+                        ? 'bg-amber-600'
+                        : 'bg-emerald-600';
+                    return (
+                      <AdvancedMarker
+                        key={wh.id}
+                        position={{ lat: wh.lat, lng: wh.lng }}
+                        title={wh.name}
+                        onClick={() => setSelected({ kind: 'warehouse', item: wh })}
+                      >
+                        <div
+                          className={`w-7 h-7 rounded-md border-2 border-white shadow-lg ${markerBg} text-white flex items-center justify-center`}
+                        >
+                          <WarehouseIcon className="w-3.5 h-3.5" />
+                        </div>
+                      </AdvancedMarker>
+                    );
+                  })}
 
                 {layers.requests &&
                   validRequests.map((req) => (
@@ -548,6 +602,57 @@ export const EmergencyMapView: React.FC<EmergencyMapViewProps> = ({
               <div className="text-xs text-slate-500">Fetching Open-Meteo telemetry...</div>
             )}
           </div>
+
+          {/* Phase 4 Selected Warehouse Stock & Supply Inspector */}
+          {selected?.kind === 'warehouse' && (
+            <div className="rounded-xl border border-emerald-500/40 bg-white dark:bg-slate-900/90 p-4 space-y-2.5 text-xs">
+              <div className="flex items-start justify-between gap-2">
+                <div>
+                  <div className="font-mono text-[10px] uppercase text-emerald-600 dark:text-emerald-400">
+                    Warehouse Inventory Layer
+                  </div>
+                  <div className="text-sm font-semibold text-slate-900 dark:text-white">{selected.item.name}</div>
+                  <div className="text-[11px] text-slate-500">
+                    {selected.item.status.replace(/_/g, ' ').toUpperCase()} · {selected.item.district || selected.item.region}
+                  </div>
+                </div>
+                {onNavigate && (
+                  <button
+                    type="button"
+                    onClick={() => onNavigate('inventory')}
+                    className="text-[11px] text-cyan-600 dark:text-cyan-400 hover:underline shrink-0"
+                  >
+                    Manage Stock
+                  </button>
+                )}
+              </div>
+              <div className="space-y-1 max-h-40 overflow-y-auto tabular-nums">
+                {(warehouseInventoryMeta.get(selected.item.id)?.items || []).length === 0 ? (
+                  <div className="text-slate-500">No inventory stock currently assigned to this warehouse.</div>
+                ) : (
+                  (warehouseInventoryMeta.get(selected.item.id)?.items || []).map((st) => (
+                    <div
+                      key={st.id}
+                      className="flex items-center justify-between py-1 border-b border-slate-100 dark:border-slate-800"
+                    >
+                      <span className="truncate pr-2 text-slate-700 dark:text-slate-200">{st.itemName}</span>
+                      <span
+                        className={`font-mono shrink-0 ${
+                          st.stockStatus === 'OUT_OF_STOCK' || st.stockStatus === 'CRITICAL'
+                            ? 'text-red-500 font-semibold'
+                            : st.stockStatus === 'LOW'
+                            ? 'text-amber-500'
+                            : 'text-emerald-600 dark:text-emerald-400'
+                        }`}
+                      >
+                        {st.availableQty.toLocaleString()} {st.unit}
+                      </span>
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+          )}
 
           <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/80 p-4 space-y-2.5 max-h-[310px] overflow-y-auto">
             <div className="text-sm font-semibold text-slate-900 dark:text-white flex items-center gap-2">

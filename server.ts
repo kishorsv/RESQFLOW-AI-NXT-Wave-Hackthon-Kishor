@@ -10,9 +10,12 @@ import type {
   DataMode,
   Dispatch,
   DispatchStatus,
+  IncomingSupplyOrder,
   Incident,
   IncidentReportRecord,
   IncidentStatus,
+  InventoryBatch,
+  InventoryCatalogItem,
   InventoryStock,
   ReliefRequest,
   StockMovement,
@@ -55,6 +58,30 @@ import {
   reassessIncidentNow,
   scheduleAutomaticReassessment,
 } from './server/intelligence.ts';
+import {
+  classifyStockLevel,
+  commitAtomicStockMovement,
+  computeDemandSupplyIntelligence,
+  computeInventoryAnalyticsOverview,
+  computeInventoryMovementAnalytics,
+  computeInventoryWarehouseAnalytics,
+  computeShortagesAndReplenishment,
+  confirmStockReservation,
+  createStockReservation,
+  evaluateInventoryExpiry,
+  evaluateStockAlerts,
+  executeWarehouseTransfer,
+  expireStaleReservations,
+  getCriticalThreshold,
+  InventoryEngineError,
+  mapCategoryToGroup,
+  matchWarehousesForRequest,
+  receiveIncomingSupply,
+  releaseStockReservation,
+  syncWarehouseOccupancy,
+  verifyIncomingSupply,
+  withStockLock,
+} from './server/inventoryEngine.ts';
 import { attachActor, AuthedRequest, rateLimit, requirePermission } from './server/rbac.ts';
 import { store } from './server/store.ts';
 
@@ -1691,6 +1718,8 @@ const ReliefCreateSchema = z.object({
     )
     .min(1),
   notes: z.string().max(1500).default(''),
+  deliveryDeadline: z.string().nullable().optional(),
+  requestingOrg: z.string().max(160).optional(),
   mode: z.enum(['operational', 'demo']).default('demo'),
 });
 
@@ -1700,6 +1729,99 @@ api.get('/relief-requests', (req, res) => {
     .filter((r) => r.mode === mode)
     .sort((a, b) => b.priorityScore - a.priorityScore);
   res.json({ requests: list });
+});
+
+api.get('/relief-requests/demand-summary', (req, res) => {
+  const mode = parseMode(req.query.mode);
+  res.json(computeDemandSupplyIntelligence(mode));
+});
+
+api.get('/relief-requests/:id', (req, res) => {
+  const id = getParam(req.params.id);
+  const target = store.state.reliefRequests.find((r) => r.id === id);
+  if (!target) return res.status(404).json({ error: 'Relief request not found' });
+  const warehouseMatches = matchWarehousesForRequest(target);
+  const reservations = store.state.stockReservations.filter((r) => r.requestId === id);
+  res.json({ request: target, warehouseMatches, reservations });
+});
+
+api.patch('/relief-requests/:id', requirePermission('relief:prioritize'), (req: AuthedRequest, res) => {
+  const id = getParam(req.params.id);
+  const target = store.state.reliefRequests.find((r) => r.id === id);
+  if (!target) return res.status(404).json({ error: 'Relief request not found' });
+
+  const schema = z.object({
+    urgency: z.enum(['low', 'medium', 'high', 'critical']).optional(),
+    notes: z.string().max(1500).optional(),
+    deliveryDeadline: z.string().nullable().optional(),
+    status: z.enum(['submitted', 'verified', 'prioritized', 'allocated', 'approved', 'dispatched', 'delivered', 'closed']).optional(),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Invalid relief request update', details: parsed.error.flatten() });
+  }
+  Object.assign(target, parsed.data, { updatedAt: new Date().toISOString() });
+  store.save();
+  res.json({ request: target });
+});
+
+api.post('/relief-requests/:id/verify', requirePermission('relief:verify'), (req: AuthedRequest, res) => {
+  const id = getParam(req.params.id);
+  const target = store.state.reliefRequests.find((r) => r.id === id);
+  if (!target) return res.status(404).json({ error: 'Relief request not found' });
+
+  const actor = req.actor!;
+  target.verificationStatus = 'verified';
+  if (target.status === 'submitted') target.status = 'verified';
+  target.updatedAt = new Date().toISOString();
+  store.save();
+
+  store.addAudit({
+    actor: actor.name,
+    role: actor.role,
+    orgId: actor.orgId,
+    action: 'relief_request.verified',
+    entityType: 'relief_request',
+    entityId: target.id,
+    summary: `Verified relief request for ${target.locationName}`,
+    mode: target.mode,
+  });
+
+  eventBus.publish({
+    event_type: 'relief_request.verified',
+    organization_id: actor.orgId,
+    entity_id: target.id,
+    source: 'relief-api',
+    mode: target.mode,
+    payload: { request: target },
+  });
+
+  res.json({ request: target });
+});
+
+api.post('/relief-requests/:id/allocate', requirePermission('allocation:recommend'), async (req: AuthedRequest, res) => {
+  const id = getParam(req.params.id);
+  const target = store.state.reliefRequests.find((r) => r.id === id);
+  if (!target) return res.status(404).json({ error: 'Relief request not found' });
+
+  const warehouseMatches = matchWarehousesForRequest(target);
+  const allocation = await generateAllocationRecommendation(target);
+
+  if (allocation.unmetItems.length > 0) {
+    store.triggerAlert({
+      dedupKey: `unfulfilled_demand:${target.id}`,
+      incidentId: target.incidentId,
+      alertType: 'unfulfilled_demand',
+      severity: target.urgency === 'critical' ? 'critical' : 'high',
+      title: `Unfulfilled Demand: ${target.locationName}`,
+      message: `${allocation.unmetItems.length} resource line(s) have remaining shortage after matching available operational warehouses.`,
+      triggerFactor: allocation.unmetItems.map((u) => `${u.itemName}: -${u.quantity} ${u.unit}`).join(', '),
+      source: 'warehouse_matching_engine',
+      mode: target.mode,
+    });
+  }
+
+  res.status(201).json({ allocation, warehouseMatches });
 });
 
 api.post('/relief-requests', requirePermission('relief:create'), (req: AuthedRequest, res) => {
@@ -1733,6 +1855,7 @@ api.post('/relief-requests', requirePermission('relief:create'), (req: AuthedReq
     id: uuidv4(),
     incidentId: data.incidentId,
     orgId: actor.orgId,
+    requestingOrg: data.requestingOrg || actor.orgId,
     requesterRole: actor.role,
     requesterName: data.requesterName,
     contactMasked,
@@ -1743,10 +1866,12 @@ api.post('/relief-requests', requirePermission('relief:create'), (req: AuthedReq
     familiesAffected: data.familiesAffected,
     vulnerableGroups: data.vulnerableGroups,
     urgency: data.urgency,
+    deliveryDeadline: data.deliveryDeadline ?? null,
     items,
     notes: data.notes,
     status: 'prioritized',
     verificationStatus: actor.role === 'citizen_reporter' ? 'unverified' : 'verified',
+    fulfillmentStatus: 'unfulfilled',
     priorityScore: prio.score,
     priorityCategory: prio.category,
     priorityBreakdown: prio.breakdown,
@@ -1758,6 +1883,18 @@ api.post('/relief-requests', requirePermission('relief:create'), (req: AuthedReq
 
   store.state.reliefRequests.unshift(request);
   store.save();
+
+  store.triggerAlert({
+    dedupKey: `new_relief_request:${request.id}`,
+    incidentId: request.incidentId,
+    alertType: 'new_relief_request',
+    severity: request.urgency === 'critical' ? 'critical' : request.urgency === 'high' ? 'high' : 'info',
+    title: `New Relief Request: ${request.locationName}`,
+    message: `${request.requesterName} requested ${request.items.map((i) => `${i.quantity} ${i.unit} ${i.itemName}`).join(', ')} (${request.peopleAffected} affected).`,
+    triggerFactor: `urgency=${request.urgency}, priority=${request.priorityScore}`,
+    source: 'relief_request_api',
+    mode: request.mode,
+  });
 
   store.addAudit({
     actor: actor.name,
@@ -1858,26 +1995,114 @@ api.post('/relief-requests/:id/override-priority', requirePermission('relief:ove
 });
 
 // ============================================================================
-// 6. WAREHOUSES, ATOMIC INVENTORY LEDGER & SHORTAGES
+// 6. WAREHOUSES, REAL INVENTORY CATALOG, ATOMIC LEDGER, RESERVATIONS & SUPPLIES
 // ============================================================================
+
+const ResourceCategoryEnum = z.enum([
+  'drinking_water',
+  'food',
+  'medical_kits',
+  'medicines',
+  'shelter',
+  'blankets',
+  'clothing',
+  'hygiene_kits',
+  'rescue_equipment',
+  'fuel',
+  'power_equipment',
+  'communication_equipment',
+  'transportation',
+  'other',
+]);
+
+const WarehouseStatusEnum = z.enum([
+  'operational',
+  'limited',
+  'temporarily_closed',
+  'temporarily_unavailable',
+  'closed',
+  'under_maintenance',
+  'unknown',
+]);
+
+const WarehouseTypeEnum = z.enum([
+  'central_hub',
+  'regional_depot',
+  'medical_cold_chain',
+  'forward_staging',
+  'mobile_unit',
+  'ngo_partner',
+]);
+
+function handleInventoryError(res: express.Response, err: unknown) {
+  if (err instanceof InventoryEngineError) {
+    return res.status(err.statusCode).json({ error: err.message, code: err.code, details: err.details });
+  }
+  const msg = err instanceof Error ? err.message : 'Inventory operation failed';
+  return res.status(500).json({ error: msg });
+}
 
 api.get('/warehouses', (req, res) => {
   const mode = parseMode(req.query.mode);
-  res.json({ warehouses: store.state.warehouses.filter((w) => w.mode === mode) });
+  const search = String(req.query.search || '').trim().toLowerCase();
+  const district = String(req.query.district || '').trim().toLowerCase();
+  const status = String(req.query.status || '').trim();
+  const warehouseType = String(req.query.type || '').trim();
+  const minCapacity = req.query.minCapacity ? Number(req.query.minCapacity) : 0;
+  const activeOnly = req.query.activeOnly === 'true';
+  const page = Math.max(1, Number(req.query.page || 1));
+  const limit = Math.min(200, Math.max(1, Number(req.query.limit || 100)));
+
+  let list = store.state.warehouses.filter((w) => w.mode === mode);
+  if (search) {
+    list = list.filter(
+      (w) =>
+        w.name.toLowerCase().includes(search) ||
+        w.location.toLowerCase().includes(search) ||
+        (w.district || w.region).toLowerCase().includes(search) ||
+        (w.managerName || '').toLowerCase().includes(search)
+    );
+  }
+  if (district && district !== 'all') {
+    list = list.filter((w) => (w.district || w.region).toLowerCase().includes(district));
+  }
+  if (status && status !== 'all') {
+    list = list.filter((w) => w.status === status);
+  }
+  if (warehouseType && warehouseType !== 'all') {
+    list = list.filter((w) => w.warehouseType === warehouseType);
+  }
+  if (minCapacity > 0 && Number.isFinite(minCapacity)) {
+    list = list.filter((w) => w.capacityUnits >= minCapacity);
+  }
+  if (activeOnly) {
+    list = list.filter((w) => w.active !== false);
+  }
+
+  const total = list.length;
+  const paged = list.slice((page - 1) * limit, page * limit);
+  res.json({ warehouses: paged, total, page, limit });
 });
 
 api.post('/warehouses', requirePermission('warehouse:manage'), (req: AuthedRequest, res) => {
   const schema = z.object({
     name: z.string().min(2).max(150),
+    warehouseType: WarehouseTypeEnum.optional().default('regional_depot'),
     location: z.string().min(2).max(200),
     region: z.string().min(2).max(120),
+    district: z.string().max(120).optional(),
+    state: z.string().max(120).optional(),
+    country: z.string().max(120).optional(),
     lat: z.number().min(-90).max(90),
     lng: z.number().min(-180).max(180),
+    managerName: z.string().max(120).optional(),
     capacityUnits: z.number().int().positive(),
-    status: z.enum(['operational', 'limited', 'temporarily_closed', 'unknown']).default('operational'),
+    status: WarehouseStatusEnum.default('operational'),
     contact: z.string().default('Command Liaison'),
     operatingHours: z.string().default('24/7'),
     accessibility: z.enum(['high', 'moderate', 'restricted']).default('high'),
+    supportedResponseTypes: z.array(z.string()).optional(),
+    active: z.boolean().optional().default(true),
     mode: z.enum(['operational', 'demo']).default('demo'),
   });
   const parsed = schema.safeParse(req.body);
@@ -1888,9 +2113,14 @@ api.post('/warehouses', requirePermission('warehouse:manage'), (req: AuthedReque
   const wh: Warehouse = {
     id: uuidv4(),
     ...parsed.data,
+    district: parsed.data.district || parsed.data.region,
+    state: parsed.data.state || '',
+    country: parsed.data.country || '',
+    supportedResponseTypes: (parsed.data.supportedResponseTypes || []) as Warehouse['supportedResponseTypes'],
     orgId: req.actor!.orgId,
     usedUnits: 0,
     lastVerified: now,
+    createdAt: now,
     updatedAt: now,
   };
   store.state.warehouses.unshift(wh);
@@ -1903,12 +2133,693 @@ api.post('/warehouses', requirePermission('warehouse:manage'), (req: AuthedReque
     action: 'warehouse.created',
     entityType: 'warehouse',
     entityId: wh.id,
-    summary: `Registered warehouse ${wh.name}`,
+    summary: `Registered warehouse ${wh.name} (${wh.status})`,
     mode: wh.mode,
+  });
+
+  eventBus.publish({
+    event_type: 'warehouse.status_changed',
+    organization_id: req.actor!.orgId,
+    entity_id: wh.id,
+    source: 'warehouse-api',
+    mode: wh.mode,
+    payload: { warehouse: wh, action: 'created' },
   });
 
   res.status(201).json({ warehouse: wh });
 });
+
+api.get('/warehouses/:id', (req, res) => {
+  const id = getParam(req.params.id);
+  const wh = store.state.warehouses.find((w) => w.id === id);
+  if (!wh) return res.status(404).json({ error: 'Warehouse not found' });
+  const vehicles = store.state.vehicles.filter((v) => v.warehouseId === id);
+  res.json({ warehouse: wh, availableVehicles: vehicles });
+});
+
+api.patch('/warehouses/:id', requirePermission('warehouse:manage'), (req: AuthedRequest, res) => {
+  const id = getParam(req.params.id);
+  const wh = store.state.warehouses.find((w) => w.id === id);
+  if (!wh) return res.status(404).json({ error: 'Warehouse not found' });
+
+  const schema = z.object({
+    name: z.string().min(2).max(150).optional(),
+    warehouseType: WarehouseTypeEnum.optional(),
+    location: z.string().min(2).max(200).optional(),
+    region: z.string().min(2).max(120).optional(),
+    district: z.string().max(120).optional(),
+    state: z.string().max(120).optional(),
+    country: z.string().max(120).optional(),
+    lat: z.number().min(-90).max(90).optional(),
+    lng: z.number().min(-180).max(180).optional(),
+    managerName: z.string().max(120).optional(),
+    capacityUnits: z.number().int().positive().optional(),
+    status: WarehouseStatusEnum.optional(),
+    contact: z.string().optional(),
+    operatingHours: z.string().optional(),
+    accessibility: z.enum(['high', 'moderate', 'restricted']).optional(),
+    supportedResponseTypes: z.array(z.string()).optional(),
+    active: z.boolean().optional(),
+    verifyNow: z.boolean().optional(),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Invalid warehouse update payload', details: parsed.error.flatten() });
+  }
+
+  const prevStatus = wh.status;
+  const prevActive = wh.active;
+  const { verifyNow, supportedResponseTypes, ...rest } = parsed.data;
+  const now = new Date().toISOString();
+
+  Object.assign(wh, rest, { updatedAt: now });
+  if (supportedResponseTypes !== undefined) {
+    wh.supportedResponseTypes = supportedResponseTypes as Warehouse['supportedResponseTypes'];
+  }
+  if (verifyNow) wh.lastVerified = now;
+  store.save();
+
+  const statusChanged = wh.status !== prevStatus || wh.active !== prevActive;
+  if (statusChanged) {
+    if (
+      wh.active === false ||
+      wh.status === 'closed' ||
+      wh.status === 'temporarily_unavailable' ||
+      wh.status === 'temporarily_closed' ||
+      wh.status === 'under_maintenance'
+    ) {
+      store.triggerAlert({
+        dedupKey: `warehouse_unavailable:${wh.id}:${wh.status}:${wh.active}`,
+        warehouseId: wh.id,
+        warehouseName: wh.name,
+        alertType: 'warehouse_unavailable',
+        severity: 'high',
+        title: `Warehouse Unavailable: ${wh.name}`,
+        message: `Warehouse operational status changed from ${prevStatus} to ${wh.status}${wh.active === false ? ' (Deactivated)' : ''}. Active dispatches should reroute.`,
+        triggerFactor: `status=${wh.status}, active=${wh.active !== false}`,
+        previousValue: prevStatus,
+        currentValue: wh.status,
+        source: `warehouse_api:${req.actor!.name}`,
+        mode: wh.mode,
+      });
+    }
+
+    eventBus.publish({
+      event_type: 'warehouse.status_changed',
+      organization_id: req.actor!.orgId,
+      entity_id: wh.id,
+      source: 'warehouse-api',
+      mode: wh.mode,
+      payload: { warehouseId: wh.id, warehouseName: wh.name, previousStatus: prevStatus, status: wh.status, active: wh.active },
+    });
+  }
+
+  store.addAudit({
+    actor: req.actor!.name,
+    role: req.actor!.role,
+    orgId: req.actor!.orgId,
+    action: 'warehouse.updated',
+    entityType: 'warehouse',
+    entityId: wh.id,
+    summary: `Updated warehouse ${wh.name} (status: ${wh.status}, active: ${wh.active !== false})`,
+    mode: wh.mode,
+  });
+
+  res.json({ warehouse: wh });
+});
+
+api.get('/warehouses/:id/inventory', (req, res) => {
+  const id = getParam(req.params.id);
+  const wh = store.state.warehouses.find((w) => w.id === id);
+  if (!wh) return res.status(404).json({ error: 'Warehouse not found' });
+  const items = store.state.inventory
+    .filter((i) => i.warehouseId === id)
+    .map((i) => ({
+      ...i,
+      stockStatus: classifyStockLevel(i),
+      criticalStock: getCriticalThreshold(i),
+      freshnessStatus: computeFreshness(i.updatedAt, store.state.settings.inventoryFreshnessSeconds),
+    }));
+  res.json({ warehouse: wh, inventory: items });
+});
+
+api.get('/warehouses/:id/movements', (req, res) => {
+  const id = getParam(req.params.id);
+  const wh = store.state.warehouses.find((w) => w.id === id);
+  if (!wh) return res.status(404).json({ error: 'Warehouse not found' });
+  const limit = Math.min(200, Math.max(1, Number(req.query.limit || 50)));
+  const movements = store.state.stockMovements.filter((m) => m.warehouseId === id).slice(0, limit);
+  res.json({ warehouse: wh, movements });
+});
+
+api.get('/warehouses/:id/summary', (req, res) => {
+  const id = getParam(req.params.id);
+  const wh = store.state.warehouses.find((w) => w.id === id);
+  if (!wh) return res.status(404).json({ error: 'Warehouse not found' });
+
+  const inventory = store.state.inventory
+    .filter((i) => i.warehouseId === id)
+    .map((i) => ({ ...i, stockStatus: classifyStockLevel(i), criticalStock: getCriticalThreshold(i) }));
+  const movements = store.state.stockMovements.filter((m) => m.warehouseId === id).slice(0, 30);
+  const pendingOutgoingDispatches = store.state.dispatches.filter(
+    (d) => d.warehouseId === id && d.status !== 'delivered' && d.status !== 'cancelled'
+  );
+  const activeReservations = store.state.stockReservations.filter(
+    (r) => r.warehouseId === id && (r.status === 'Reserved' || r.status === 'Partially Reserved' || r.status === 'Allocated')
+  );
+  const incomingSupplies = store.state.incomingSupplies.filter(
+    (s) => s.warehouseId === id && s.status !== 'Verified' && s.status !== 'Cancelled'
+  );
+  const vehicles = store.state.vehicles.filter((v) => v.warehouseId === id);
+
+  res.json({
+    warehouse: wh,
+    stats: {
+      skuCount: inventory.length,
+      totalOnHand: inventory.reduce((s, i) => s + i.totalQty, 0),
+      totalAvailable: inventory.reduce((s, i) => s + i.availableQty, 0),
+      totalReserved: inventory.reduce((s, i) => s + i.reservedQty, 0),
+      lowOrCriticalCount: inventory.filter((i) => i.stockStatus !== 'NORMAL').length,
+      utilizationPct: wh.capacityUnits > 0 ? Math.min(100, Math.round((wh.usedUnits / wh.capacityUnits) * 100)) : 0,
+    },
+    inventory,
+    movements,
+    pendingOutgoingDispatches,
+    activeReservations,
+    incomingSupplies,
+    vehicles,
+  });
+});
+
+// --- Inventory Catalog (/api/v1/inventory/items) ---
+
+api.get('/inventory/items', (req, res) => {
+  const mode = parseMode(req.query.mode);
+  const search = String(req.query.search || '').trim().toLowerCase();
+  const category = String(req.query.category || '').trim();
+  const activeOnly = req.query.activeOnly === 'true';
+
+  let items = store.state.inventoryCatalog.filter((c) => c.mode === mode);
+  if (search) {
+    items = items.filter(
+      (c) =>
+        c.name.toLowerCase().includes(search) ||
+        c.sku.toLowerCase().includes(search) ||
+        c.categoryGroup.toLowerCase().includes(search) ||
+        c.supplier.toLowerCase().includes(search)
+    );
+  }
+  if (category && category !== 'all') {
+    items = items.filter((c) => c.category === category || c.categoryGroup === category);
+  }
+  if (activeOnly) {
+    items = items.filter((c) => c.active);
+  }
+  res.json({ items, total: items.length });
+});
+
+api.post('/inventory/items', requirePermission('inventory:catalog'), (req: AuthedRequest, res) => {
+  const schema = z.object({
+    sku: z.string().min(2).max(60),
+    name: z.string().min(2).max(160),
+    category: ResourceCategoryEnum,
+    description: z.string().max(600).default(''),
+    unit: z.string().min(1).max(40).default('units'),
+    minStock: z.number().int().min(0).default(100),
+    criticalStock: z.number().int().min(0).optional(),
+    reorderQty: z.number().int().min(0).default(150),
+    storageRequirements: z.string().max(250).default('Standard dry storage'),
+    expiryTracking: z.boolean().default(false),
+    supplier: z.string().max(160).default('Verified Relief Supplier'),
+    active: z.boolean().default(true),
+    mode: z.enum(['operational', 'demo']).default('demo'),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Invalid catalog item payload', details: parsed.error.flatten() });
+  }
+  const data = parsed.data;
+  const dup = store.state.inventoryCatalog.find(
+    (c) => c.mode === data.mode && c.sku.toLowerCase() === data.sku.toLowerCase()
+  );
+  if (dup) {
+    return res.status(409).json({ error: `SKU "${data.sku}" already exists in catalog` });
+  }
+
+  const now = new Date().toISOString();
+  const item: InventoryCatalogItem = {
+    id: uuidv4(),
+    sku: data.sku.trim(),
+    name: data.name.trim(),
+    category: data.category,
+    categoryGroup: mapCategoryToGroup(data.category),
+    description: data.description,
+    unit: data.unit,
+    minStock: data.minStock,
+    criticalStock: data.criticalStock ?? Math.max(1, Math.floor(data.minStock * 0.5)),
+    reorderQty: data.reorderQty,
+    storageRequirements: data.storageRequirements,
+    expiryTracking: data.expiryTracking,
+    supplier: data.supplier,
+    active: data.active,
+    mode: data.mode,
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  store.state.inventoryCatalog.unshift(item);
+  store.save();
+
+  store.addAudit({
+    actor: req.actor!.name,
+    role: req.actor!.role,
+    orgId: req.actor!.orgId,
+    action: 'inventory_catalog.created',
+    entityType: 'inventory_catalog',
+    entityId: item.id,
+    summary: `Added catalog item ${item.name} (${item.sku})`,
+    mode: item.mode,
+  });
+
+  res.status(201).json({ item });
+});
+
+api.get('/inventory/items/:id', (req, res) => {
+  const id = getParam(req.params.id);
+  const item = store.state.inventoryCatalog.find((c) => c.id === id);
+  if (!item) return res.status(404).json({ error: 'Catalog item not found' });
+  const stockRecords = store.state.inventory.filter((s) => s.itemId === id || s.sku === item.sku);
+  res.json({ item, stockRecords });
+});
+
+api.patch('/inventory/items/:id', requirePermission('inventory:catalog'), (req: AuthedRequest, res) => {
+  const id = getParam(req.params.id);
+  const item = store.state.inventoryCatalog.find((c) => c.id === id);
+  if (!item) return res.status(404).json({ error: 'Catalog item not found' });
+
+  const schema = z.object({
+    name: z.string().min(2).max(160).optional(),
+    category: ResourceCategoryEnum.optional(),
+    description: z.string().max(600).optional(),
+    unit: z.string().min(1).max(40).optional(),
+    minStock: z.number().int().min(0).optional(),
+    criticalStock: z.number().int().min(0).optional(),
+    reorderQty: z.number().int().min(0).optional(),
+    storageRequirements: z.string().max(250).optional(),
+    expiryTracking: z.boolean().optional(),
+    supplier: z.string().max(160).optional(),
+    active: z.boolean().optional(),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Invalid catalog item update', details: parsed.error.flatten() });
+  }
+  Object.assign(item, parsed.data, { updatedAt: new Date().toISOString() });
+  if (parsed.data.category) item.categoryGroup = mapCategoryToGroup(parsed.data.category);
+  store.save();
+  res.json({ item });
+});
+
+// --- Inventory Stock, Ledger Operations, Alerts, Shortages, Expiry & Analytics ---
+
+api.get('/inventory/stock', (req, res) => {
+  const mode = parseMode(req.query.mode);
+  const warehouseId = req.query.warehouseId ? String(req.query.warehouseId) : '';
+  const category = req.query.category ? String(req.query.category) : '';
+  const status = req.query.status ? String(req.query.status) : '';
+  const search = String(req.query.search || '').trim().toLowerCase();
+  const page = Math.max(1, Number(req.query.page || 1));
+  const limit = Math.min(200, Math.max(1, Number(req.query.limit || 100)));
+
+  let list = store.state.inventory
+    .filter((i) => i.mode === mode)
+    .map((i) => ({
+      ...i,
+      stockStatus: classifyStockLevel(i),
+      criticalStock: getCriticalThreshold(i),
+      freshnessStatus: computeFreshness(i.updatedAt, store.state.settings.inventoryFreshnessSeconds),
+    }));
+
+  if (warehouseId && warehouseId !== 'all') list = list.filter((i) => i.warehouseId === warehouseId);
+  if (category && category !== 'all') list = list.filter((i) => i.category === category);
+  if (status && status !== 'all') list = list.filter((i) => i.stockStatus === status);
+  if (search) {
+    list = list.filter((i) => i.itemName.toLowerCase().includes(search) || i.sku.toLowerCase().includes(search));
+  }
+
+  const total = list.length;
+  const paged = list.slice((page - 1) * limit, page * limit);
+  res.json({ stock: paged, inventory: paged, total, page, limit });
+});
+
+api.get('/inventory/stock/:id', (req, res) => {
+  const id = getParam(req.params.id);
+  const stock = store.state.inventory.find((i) => i.id === id);
+  if (!stock) return res.status(404).json({ error: 'Stock record not found' });
+  const movements = store.state.stockMovements.filter((m) => m.stockId === id).slice(0, 50);
+  const batches = store.state.inventoryBatches.filter((b) => b.stockId === id);
+  const reservations = store.state.stockReservations.filter((r) => r.stockId === id);
+  res.json({
+    stock: { ...stock, stockStatus: classifyStockLevel(stock), criticalStock: getCriticalThreshold(stock) },
+    movements,
+    batches,
+    reservations,
+  });
+});
+
+api.post('/inventory/receive', requirePermission('inventory:move'), async (req: AuthedRequest, res) => {
+  const schema = z.object({
+    stockId: z.string().optional(),
+    warehouseId: z.string().optional(),
+    itemId: z.string().optional(),
+    sku: z.string().optional(),
+    itemName: z.string().optional(),
+    category: ResourceCategoryEnum.optional(),
+    unit: z.string().optional(),
+    quantity: z.number().int().positive(),
+    reason: z.string().min(3).max(400).default('Inbound stock receipt'),
+    referenceId: z.string().optional(),
+    idempotencyKey: z.string().optional(),
+    lotNumber: z.string().optional(),
+    expiryDate: z.string().nullable().optional(),
+    batchLocation: z.string().optional(),
+    mode: z.enum(['operational', 'demo']).default('demo'),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Invalid receive stock payload', details: parsed.error.flatten() });
+  }
+  const d = parsed.data;
+  try {
+    let stockId = d.stockId;
+    if (!stockId) {
+      if (!d.warehouseId) {
+        return res.status(400).json({ error: 'Either stockId or warehouseId + sku/itemId is required' });
+      }
+      const wh = store.state.warehouses.find((w) => w.id === d.warehouseId);
+      if (!wh) return res.status(404).json({ error: 'Warehouse not found' });
+
+      const catalogItem = d.itemId
+        ? store.state.inventoryCatalog.find((c) => c.id === d.itemId)
+        : d.sku
+          ? store.state.inventoryCatalog.find((c) => c.sku === d.sku && c.mode === wh.mode)
+          : undefined;
+
+      const resolvedSku = d.sku || catalogItem?.sku;
+      const resolvedName = d.itemName || catalogItem?.name;
+      if (!resolvedSku || !resolvedName) {
+        return res.status(400).json({ error: 'SKU and itemName (or valid itemId) are required to create stock record' });
+      }
+
+      let existing = store.state.inventory.find(
+        (s) => s.warehouseId === wh.id && s.sku === resolvedSku && s.mode === wh.mode
+      );
+      if (!existing) {
+        const now = new Date().toISOString();
+        existing = {
+          id: uuidv4(),
+          itemId: catalogItem?.id || d.itemId,
+          warehouseId: wh.id,
+          sku: resolvedSku,
+          itemName: resolvedName,
+          category: d.category || catalogItem?.category || 'other',
+          unit: d.unit || catalogItem?.unit || 'units',
+          totalQty: 0,
+          availableQty: 0,
+          reservedQty: 0,
+          inTransitQty: 0,
+          damagedQty: 0,
+          expiredQty: 0,
+          minStock: catalogItem?.minStock ?? 100,
+          criticalStock: catalogItem?.criticalStock ?? 50,
+          reorderThreshold: catalogItem?.reorderQty ?? 150,
+          stockStatus: 'OUT_OF_STOCK',
+          version: 1,
+          mode: wh.mode,
+          updatedAt: now,
+        };
+        store.state.inventory.unshift(existing);
+      }
+      stockId = existing.id;
+    }
+
+    const result = await withStockLock([stockId], () =>
+      commitAtomicStockMovement({
+        stockId: stockId!,
+        type: 'inbound',
+        quantity: d.quantity,
+        reason: d.reason,
+        referenceId: d.referenceId,
+        idempotencyKey: d.idempotencyKey,
+        actor: { name: req.actor!.name, role: req.actor!.role, orgId: req.actor!.orgId },
+      })
+    );
+
+    let batch: InventoryBatch | null = null;
+    if (d.lotNumber || d.expiryDate !== undefined) {
+      const now = new Date().toISOString();
+      batch = {
+        id: uuidv4(),
+        stockId: result.stock.id,
+        warehouseId: result.stock.warehouseId,
+        itemId: result.stock.itemId,
+        sku: result.stock.sku,
+        itemName: result.stock.itemName,
+        lotNumber: d.lotNumber || `LOT-${Date.now().toString(36).toUpperCase()}`,
+        quantity: d.quantity,
+        receivedDate: now,
+        expiryDate: d.expiryDate ?? null,
+        qualityStatus: 'good',
+        storageRequirements: 'Standard warehouse storage',
+        batchLocation: d.batchLocation || 'Receiving Bay',
+        mode: result.stock.mode,
+        createdAt: now,
+        updatedAt: now,
+      };
+      store.state.inventoryBatches.unshift(batch);
+      store.save();
+    }
+
+    res.status(result.idempotentReplay ? 200 : 201).json({
+      stock: result.stock,
+      item: result.stock,
+      movement: result.movement,
+      batch,
+      idempotentReplay: result.idempotentReplay,
+    });
+  } catch (err) {
+    return handleInventoryError(res, err);
+  }
+});
+
+api.post('/inventory/dispatch', requirePermission('inventory:move'), async (req: AuthedRequest, res) => {
+  const schema = z.object({
+    stockId: z.string().min(1),
+    quantity: z.number().int().positive(),
+    reason: z.string().min(3).max(400).default('Emergency field dispatch'),
+    referenceId: z.string().optional(),
+    idempotencyKey: z.string().optional(),
+    expectedVersion: z.number().int().optional(),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Invalid dispatch stock payload', details: parsed.error.flatten() });
+  }
+  try {
+    const result = await withStockLock([parsed.data.stockId], () =>
+      commitAtomicStockMovement({
+        ...parsed.data,
+        type: 'outbound',
+        actor: { name: req.actor!.name, role: req.actor!.role, orgId: req.actor!.orgId },
+      })
+    );
+    res.status(result.idempotentReplay ? 200 : 201).json({
+      stock: result.stock,
+      item: result.stock,
+      movement: result.movement,
+      alert: result.alert,
+      idempotentReplay: result.idempotentReplay,
+    });
+  } catch (err) {
+    return handleInventoryError(res, err);
+  }
+});
+
+api.post('/inventory/adjust', requirePermission('inventory:adjust'), async (req: AuthedRequest, res) => {
+  const schema = z.object({
+    stockId: z.string().min(1),
+    type: z.enum(['adjustment', 'damage', 'expiry', 'return', 'reconciliation']).default('adjustment'),
+    quantity: z.number().int().refine((n) => n !== 0, 'Quantity cannot be zero'),
+    reason: z.string().min(3).max(400),
+    referenceId: z.string().optional(),
+    expectedVersion: z.number().int().optional(),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Invalid stock adjustment payload', details: parsed.error.flatten() });
+  }
+  try {
+    const result = await withStockLock([parsed.data.stockId], () =>
+      commitAtomicStockMovement({
+        ...parsed.data,
+        actor: { name: req.actor!.name, role: req.actor!.role, orgId: req.actor!.orgId },
+      })
+    );
+    res.status(201).json({
+      stock: result.stock,
+      item: result.stock,
+      movement: result.movement,
+      alert: result.alert,
+    });
+  } catch (err) {
+    return handleInventoryError(res, err);
+  }
+});
+
+api.post('/inventory/transfer', requirePermission('inventory:transfer'), async (req: AuthedRequest, res) => {
+  const schema = z.object({
+    sourceStockId: z.string().min(1),
+    destinationWarehouseId: z.string().min(1),
+    quantity: z.number().int().positive(),
+    reason: z.string().min(3).max(400).default('Inter-warehouse stock rebalancing'),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Invalid warehouse transfer payload', details: parsed.error.flatten() });
+  }
+  try {
+    const result = await executeWarehouseTransfer({
+      ...parsed.data,
+      actor: { name: req.actor!.name, role: req.actor!.role, orgId: req.actor!.orgId },
+    });
+    res.status(201).json(result);
+  } catch (err) {
+    return handleInventoryError(res, err);
+  }
+});
+
+api.get('/inventory/movements', (req, res) => {
+  const mode = parseMode(req.query.mode);
+  const warehouseId = req.query.warehouseId ? String(req.query.warehouseId) : '';
+  const stockId = req.query.stockId ? String(req.query.stockId) : '';
+  const type = req.query.type ? String(req.query.type) : '';
+  const page = Math.max(1, Number(req.query.page || 1));
+  const limit = Math.min(200, Math.max(1, Number(req.query.limit || 60)));
+
+  let list = store.state.stockMovements.filter((m) => m.mode === mode);
+  if (warehouseId && warehouseId !== 'all') list = list.filter((m) => m.warehouseId === warehouseId);
+  if (stockId) list = list.filter((m) => m.stockId === stockId);
+  if (type && type !== 'all') list = list.filter((m) => m.type === type);
+
+  const total = list.length;
+  const paged = list.slice((page - 1) * limit, page * limit);
+  res.json({ movements: paged, total, page, limit });
+});
+
+api.get('/inventory/alerts', (req, res) => {
+  const mode = parseMode(req.query.mode);
+  const status = req.query.status ? String(req.query.status) : '';
+  const invAlertTypes = new Set([
+    'inventory_low_stock',
+    'inventory_critical_stock',
+    'inventory_out_of_stock',
+    'new_relief_request',
+    'unfulfilled_demand',
+    'reservation_conflict',
+    'inventory_expiring_supply',
+    'inventory_expired_supply',
+    'incoming_supply_delayed',
+    'warehouse_unavailable',
+    'stock_discrepancy',
+  ]);
+  let alerts = store.state.alerts.filter((a) => a.mode === mode && invAlertTypes.has(a.alertType));
+  if (status && status !== 'all') alerts = alerts.filter((a) => a.status === status);
+  res.json({ alerts, total: alerts.length });
+});
+
+api.get('/inventory/shortages', (req, res) => {
+  const mode = parseMode(req.query.mode);
+  res.json(computeShortagesAndReplenishment(mode));
+});
+
+api.get('/inventory/expiry', (req, res) => {
+  const mode = parseMode(req.query.mode);
+  res.json(evaluateInventoryExpiry(mode));
+});
+
+api.post('/inventory/batches', requirePermission('inventory:move'), (req: AuthedRequest, res) => {
+  const schema = z.object({
+    stockId: z.string().min(1),
+    lotNumber: z.string().min(2).max(80),
+    quantity: z.number().int().positive(),
+    receivedDate: z.string().optional(),
+    expiryDate: z.string().nullable().optional(),
+    storageRequirements: z.string().max(250).default('Standard dry storage'),
+    batchLocation: z.string().max(120).default('Main Racking'),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Invalid batch payload', details: parsed.error.flatten() });
+  }
+  const stock = store.state.inventory.find((s) => s.id === parsed.data.stockId);
+  if (!stock) return res.status(404).json({ error: 'Stock record not found' });
+
+  const now = new Date().toISOString();
+  const batch: InventoryBatch = {
+    id: uuidv4(),
+    stockId: stock.id,
+    warehouseId: stock.warehouseId,
+    itemId: stock.itemId,
+    sku: stock.sku,
+    itemName: stock.itemName,
+    lotNumber: parsed.data.lotNumber,
+    quantity: parsed.data.quantity,
+    receivedDate: parsed.data.receivedDate || now,
+    expiryDate: parsed.data.expiryDate ?? null,
+    qualityStatus: 'good',
+    storageRequirements: parsed.data.storageRequirements,
+    batchLocation: parsed.data.batchLocation,
+    mode: stock.mode,
+    createdAt: now,
+    updatedAt: now,
+  };
+  store.state.inventoryBatches.unshift(batch);
+  store.save();
+
+  // Immediately evaluate expiry so past-dated batches are quarantined accurately
+  const expiryReport = evaluateInventoryExpiry(stock.mode, req.actor!.name);
+  const latestBatch = store.state.inventoryBatches.find((b) => b.id === batch.id) || batch;
+
+  res.status(201).json({ batch: latestBatch, expirySummary: expiryReport.summary });
+});
+
+api.get('/inventory/analytics/overview', (req, res) => {
+  const mode = parseMode(req.query.mode);
+  res.json(
+    computeInventoryAnalyticsOverview(mode, {
+      warehouseId: req.query.warehouseId ? String(req.query.warehouseId) : undefined,
+      category: req.query.category ? String(req.query.category) : undefined,
+      status: req.query.status ? String(req.query.status) : undefined,
+    })
+  );
+});
+
+api.get('/inventory/analytics/demand', (req, res) => {
+  const mode = parseMode(req.query.mode);
+  res.json(computeDemandSupplyIntelligence(mode));
+});
+
+api.get('/inventory/analytics/warehouse', (req, res) => {
+  const mode = parseMode(req.query.mode);
+  res.json({ warehouses: computeInventoryWarehouseAnalytics(mode) });
+});
+
+api.get('/inventory/analytics/movements', (req, res) => {
+  const mode = parseMode(req.query.mode);
+  res.json(computeInventoryMovementAnalytics(mode));
+});
+
+// --- Backwards-compatible Phase 1-3 Inventory Routes ---
 
 api.get('/inventory', (req, res) => {
   const mode = parseMode(req.query.mode);
@@ -1920,6 +2831,8 @@ api.get('/inventory', (req, res) => {
   res.json({
     inventory: items.map((i) => ({
       ...i,
+      stockStatus: classifyStockLevel(i),
+      criticalStock: getCriticalThreshold(i),
       freshnessStatus: computeFreshness(i.updatedAt, store.state.settings.inventoryFreshnessSeconds),
     })),
     shortages,
@@ -1930,27 +2843,14 @@ api.get('/inventory', (req, res) => {
 api.post('/inventory', requirePermission('inventory:move'), (req: AuthedRequest, res) => {
   const schema = z.object({
     warehouseId: z.string().min(1),
+    itemId: z.string().optional(),
     sku: z.string().min(2),
     itemName: z.string().min(2),
-    category: z.enum([
-      'drinking_water',
-      'food',
-      'medical_kits',
-      'medicines',
-      'shelter',
-      'blankets',
-      'clothing',
-      'hygiene_kits',
-      'rescue_equipment',
-      'fuel',
-      'power_equipment',
-      'communication_equipment',
-      'transportation',
-      'other',
-    ]),
+    category: ResourceCategoryEnum,
     unit: z.string().default('units'),
     availableQty: z.number().int().min(0),
     minStock: z.number().int().min(0).default(100),
+    criticalStock: z.number().int().min(0).optional(),
     reorderThreshold: z.number().int().min(0).default(150),
     mode: z.enum(['operational', 'demo']).default('demo'),
   });
@@ -1961,6 +2861,7 @@ api.post('/inventory', requirePermission('inventory:move'), (req: AuthedRequest,
   const item: InventoryStock = {
     id: uuidv4(),
     ...parsed.data,
+    criticalStock: parsed.data.criticalStock ?? Math.max(1, Math.floor(parsed.data.minStock * 0.5)),
     totalQty: parsed.data.availableQty,
     reservedQty: 0,
     inTransitQty: 0,
@@ -1969,8 +2870,33 @@ api.post('/inventory', requirePermission('inventory:move'), (req: AuthedRequest,
     version: 1,
     updatedAt: now,
   };
+  item.stockStatus = classifyStockLevel(item);
   store.state.inventory.unshift(item);
+  syncWarehouseOccupancy(item.warehouseId);
+
+  // Record opening balance ledger movement so every quantity has ledger traceability
+  if (item.availableQty > 0) {
+    store.state.stockMovements.unshift({
+      id: uuidv4(),
+      stockId: item.id,
+      itemId: item.itemId,
+      warehouseId: item.warehouseId,
+      itemName: item.itemName,
+      type: 'inbound',
+      quantity: item.availableQty,
+      previousAvailable: 0,
+      newAvailable: item.availableQty,
+      reason: 'Initial stock balance registered',
+      actor: req.actor!.name,
+      role: req.actor!.role,
+      orgId: req.actor!.orgId,
+      mode: item.mode,
+      createdAt: now,
+    });
+  }
+
   store.save();
+  evaluateStockAlerts(item, { name: req.actor!.name, role: req.actor!.role, orgId: req.actor!.orgId });
 
   eventBus.publish({
     event_type: 'inventory.updated',
@@ -1984,11 +2910,11 @@ api.post('/inventory', requirePermission('inventory:move'), (req: AuthedRequest,
   res.status(201).json({ item });
 });
 
-api.post('/inventory/movements', requirePermission('inventory:move'), (req: AuthedRequest, res) => {
+api.post('/inventory/movements', requirePermission('inventory:move'), async (req: AuthedRequest, res) => {
   const schema = z.object({
     stockId: z.string().min(1),
-    type: z.enum(['inbound', 'outbound', 'transfer', 'reservation', 'release', 'adjustment', 'damage', 'expiry', 'reconciliation']),
-    quantity: z.number().int().positive(),
+    type: z.enum(['inbound', 'outbound', 'transfer', 'reservation', 'release', 'adjustment', 'damage', 'expiry', 'return', 'reconciliation']),
+    quantity: z.number().int().refine((n) => n !== 0, 'Quantity cannot be zero'),
     reason: z.string().min(3).max(400),
     idempotencyKey: z.string().optional(),
     expectedVersion: z.number().int().optional(),
@@ -1997,136 +2923,281 @@ api.post('/inventory/movements', requirePermission('inventory:move'), (req: Auth
   const parsed = schema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: 'Invalid stock movement', details: parsed.error.flatten() });
 
-  const { stockId, type, quantity, reason, idempotencyKey, expectedVersion, referenceId } = parsed.data;
-
-  // Idempotency protection
-  if (idempotencyKey) {
-    const existingMov = store.state.stockMovements.find((m) => m.idempotencyKey === idempotencyKey);
-    if (existingMov) {
-      const currentStock = store.state.inventory.find((i) => i.id === stockId);
-      return res.status(200).json({ movement: existingMov, item: currentStock, idempotentReplay: true });
+  try {
+    const result = await withStockLock([parsed.data.stockId], () =>
+      commitAtomicStockMovement({
+        ...parsed.data,
+        actor: { name: req.actor!.name, role: req.actor!.role, orgId: req.actor!.orgId },
+      })
+    );
+    if (result.idempotentReplay) {
+      return res.status(200).json({ movement: result.movement, item: result.stock, idempotentReplay: true });
     }
+    return res.status(201).json({ movement: result.movement, item: result.stock, alert: result.alert });
+  } catch (err) {
+    if (err instanceof InventoryEngineError) {
+      // Preserve 400 status for insufficient stock on legacy /inventory/movements endpoint while keeping 409 for version conflict
+      const status = err.code === 'VERSION_CONFLICT' ? 409 : err.code === 'STOCK_NOT_FOUND' ? 404 : 400;
+      return res.status(status).json({ error: err.message, code: err.code });
+    }
+    return handleInventoryError(res, err);
   }
+});
 
-  const stock = store.state.inventory.find((i) => i.id === stockId);
-  if (!stock) return res.status(404).json({ error: 'Inventory stock record not found' });
+// --- Stock Reservations (/api/v1/reservations) ---
 
-  // Optimistic concurrency guard
-  if (expectedVersion !== undefined && stock.version !== expectedVersion) {
-    return res.status(409).json({
-      error: `Version conflict: expected v${expectedVersion}, current is v${stock.version}. Reload stock before retrying.`,
+api.get('/reservations', (req, res) => {
+  const mode = parseMode(req.query.mode);
+  expireStaleReservations(mode);
+  const warehouseId = req.query.warehouseId ? String(req.query.warehouseId) : '';
+  const requestId = req.query.requestId ? String(req.query.requestId) : '';
+  const status = req.query.status ? String(req.query.status) : '';
+
+  let list = store.state.stockReservations.filter((r) => r.mode === mode);
+  if (warehouseId && warehouseId !== 'all') list = list.filter((r) => r.warehouseId === warehouseId);
+  if (requestId) list = list.filter((r) => r.requestId === requestId);
+  if (status && status !== 'all') list = list.filter((r) => r.status === status);
+
+  res.json({ reservations: list, total: list.length });
+});
+
+api.post('/reservations', requirePermission('reservation:manage'), async (req: AuthedRequest, res) => {
+  const schema = z.object({
+    stockId: z.string().min(1),
+    requestedQty: z.number().int().positive(),
+    allowPartial: z.boolean().optional().default(false),
+    requestId: z.string().nullable().optional(),
+    incidentId: z.string().nullable().optional(),
+    expiresInHours: z.number().positive().max(720).optional().default(24),
+    notes: z.string().max(400).optional(),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Invalid reservation payload', details: parsed.error.flatten() });
+  }
+  try {
+    const result = await createStockReservation({
+      ...parsed.data,
+      actor: { name: req.actor!.name, role: req.actor!.role, orgId: req.actor!.orgId },
     });
+    res.status(201).json(result);
+  } catch (err) {
+    return handleInventoryError(res, err);
+  }
+});
+
+api.get('/reservations/:id', (req, res) => {
+  expireStaleReservations();
+  const id = getParam(req.params.id);
+  const reservation = store.state.stockReservations.find((r) => r.id === id);
+  if (!reservation) return res.status(404).json({ error: 'Reservation not found' });
+  res.json({ reservation });
+});
+
+api.post('/reservations/:id/release', requirePermission('reservation:manage'), async (req: AuthedRequest, res) => {
+  const id = getParam(req.params.id);
+  const reason = String(req.body?.reason || 'Released by logistics operator');
+  try {
+    const result = await releaseStockReservation(
+      id,
+      { name: req.actor!.name, role: req.actor!.role, orgId: req.actor!.orgId },
+      reason
+    );
+    res.json(result);
+  } catch (err) {
+    return handleInventoryError(res, err);
+  }
+});
+
+api.post('/reservations/:id/confirm', requirePermission('reservation:manage'), async (req: AuthedRequest, res) => {
+  const id = getParam(req.params.id);
+  const schema = z.object({
+    status: z.enum(['Allocated', 'Dispatched', 'Delivered']).default('Allocated'),
+    note: z.string().max(400).optional(),
+  });
+  const parsed = schema.safeParse(req.body || {});
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Invalid reservation confirmation payload', details: parsed.error.flatten() });
+  }
+  try {
+    const result = await confirmStockReservation(
+      id,
+      { name: req.actor!.name, role: req.actor!.role, orgId: req.actor!.orgId },
+      parsed.data.status,
+      parsed.data.note
+    );
+    res.json(result);
+  } catch (err) {
+    return handleInventoryError(res, err);
+  }
+});
+
+// --- Incoming Supplies & Procurement (/api/v1/supplies/incoming) ---
+
+api.get('/supplies/incoming', (req, res) => {
+  const mode = parseMode(req.query.mode);
+  const warehouseId = req.query.warehouseId ? String(req.query.warehouseId) : '';
+  const status = req.query.status ? String(req.query.status) : '';
+
+  let list = store.state.incomingSupplies.filter((s) => s.mode === mode);
+  if (warehouseId && warehouseId !== 'all') list = list.filter((s) => s.warehouseId === warehouseId);
+  if (status && status !== 'all') list = list.filter((s) => s.status === status);
+
+  // Flag overdue in-transit supplies cleanly
+  const nowMs = Date.now();
+  for (const sup of list) {
+    if ((sup.status === 'In Transit' || sup.status === 'Approved') && new Date(sup.expectedArrival).getTime() < nowMs) {
+      sup.status = 'Delayed';
+      store.triggerAlert({
+        dedupKey: `incoming_supply_delayed:${sup.id}`,
+        warehouseId: sup.warehouseId,
+        warehouseName: sup.warehouseName,
+        alertType: 'incoming_supply_delayed',
+        severity: 'warning',
+        title: `Incoming Supply Delayed: ${sup.trackingReference}`,
+        message: `Shipment from ${sup.supplier} to ${sup.warehouseName} passed expected arrival (${sup.expectedArrival}).`,
+        triggerFactor: `expectedArrival=${sup.expectedArrival}`,
+        source: 'supply_monitor',
+        mode: sup.mode,
+      });
+    }
   }
 
-  const prevAvail = stock.availableQty;
+  res.json({ supplies: list, total: list.length });
+});
 
-  // Atomic negative-stock prevention
-  if (type === 'inbound' || type === 'adjustment') {
-    stock.availableQty += quantity;
-    stock.totalQty += quantity;
-  } else if (type === 'outbound' || type === 'transfer') {
-    if (stock.availableQty < quantity) {
-      return res.status(400).json({
-        error: `Insufficient available stock. Requested ${quantity}, available ${stock.availableQty}. Negative stock is strictly forbidden.`,
-      });
-    }
-    stock.availableQty -= quantity;
-    stock.totalQty -= quantity;
-  } else if (type === 'reservation') {
-    if (stock.availableQty < quantity) {
-      return res.status(400).json({
-        error: `Cannot reserve ${quantity} units; only ${stock.availableQty} available.`,
-      });
-    }
-    stock.availableQty -= quantity;
-    stock.reservedQty += quantity;
-  } else if (type === 'release') {
-    if (stock.reservedQty < quantity) {
-      return res.status(400).json({
-        error: `Cannot release ${quantity} reserved units; only ${stock.reservedQty} reserved.`,
-      });
-    }
-    stock.reservedQty -= quantity;
-    stock.availableQty += quantity;
-  } else if (type === 'damage') {
-    if (stock.availableQty < quantity) {
-      return res.status(400).json({ error: `Cannot mark ${quantity} damaged; only ${stock.availableQty} available.` });
-    }
-    stock.availableQty -= quantity;
-    stock.damagedQty += quantity;
-  } else if (type === 'expiry') {
-    if (stock.availableQty < quantity) {
-      return res.status(400).json({ error: `Cannot mark ${quantity} expired; only ${stock.availableQty} available.` });
-    }
-    stock.availableQty -= quantity;
-    stock.expiredQty += quantity;
-  } else if (type === 'reconciliation') {
-    stock.totalQty = stock.availableQty + stock.reservedQty + stock.damagedQty + stock.expiredQty;
+api.post('/supplies/incoming', requirePermission('supply:manage'), (req: AuthedRequest, res) => {
+  const schema = z.object({
+    supplier: z.string().min(2).max(160),
+    warehouseId: z.string().min(1),
+    trackingReference: z.string().min(2).max(80).optional(),
+    expectedArrival: z.string().min(4),
+    status: z.enum(['Pending', 'Approved', 'In Transit']).default('In Transit'),
+    items: z
+      .array(
+        z.object({
+          itemId: z.string().optional(),
+          sku: z.string().min(2),
+          itemName: z.string().min(2),
+          category: ResourceCategoryEnum,
+          unit: z.string().default('units'),
+          orderedQty: z.number().int().positive(),
+          lotNumber: z.string().optional(),
+          expiryDate: z.string().nullable().optional(),
+        })
+      )
+      .min(1),
+    mode: z.enum(['operational', 'demo']).default('demo'),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Invalid incoming supply payload', details: parsed.error.flatten() });
   }
+  const d = parsed.data;
+  const wh = store.state.warehouses.find((w) => w.id === d.warehouseId);
+  if (!wh) return res.status(404).json({ error: 'Destination warehouse not found' });
 
   const now = new Date().toISOString();
-  stock.version += 1;
-  stock.updatedAt = now;
-
-  const actor = req.actor!;
-  const movement: StockMovement = {
+  const order: IncomingSupplyOrder = {
     id: uuidv4(),
-    idempotencyKey,
-    stockId: stock.id,
-    warehouseId: stock.warehouseId,
-    itemName: stock.itemName,
-    type,
-    quantity,
-    previousAvailable: prevAvail,
-    newAvailable: stock.availableQty,
-    reason,
-    referenceId,
-    actor: actor.name,
-    role: actor.role,
-    mode: stock.mode,
+    supplier: d.supplier,
+    warehouseId: wh.id,
+    warehouseName: wh.name,
+    trackingReference: d.trackingReference || `TRK-${uuidv4().slice(0, 8).toUpperCase()}`,
+    expectedArrival: d.expectedArrival,
+    actualArrival: null,
+    status: d.status,
+    verificationStatus: 'unverified',
+    items: d.items.map((it) => ({ ...it, receivedQty: 0, damagedQty: 0 })),
+    orgId: req.actor!.orgId,
+    createdBy: req.actor!.name,
+    verifiedBy: null,
+    mode: wh.mode,
     createdAt: now,
+    updatedAt: now,
   };
 
-  store.state.stockMovements.unshift(movement);
-  store.save();
+  store.state.incomingSupplies.unshift(order);
 
-  store.addAudit({
-    actor: actor.name,
-    role: actor.role,
-    orgId: actor.orgId,
-    action: `inventory.${type}`,
-    entityType: 'inventory',
-    entityId: stock.id,
-    summary: `${type.toUpperCase()} ${quantity} ${stock.unit} of ${stock.itemName} (${prevAvail} -> ${stock.availableQty})`,
-    mode: stock.mode,
-  });
-
-  if (stock.availableQty < stock.minStock) {
-    store.addNotification({
-      dedupKey: `${stock.mode}:inv:shortage:${stock.id}`,
-      userId: 'all',
-      orgId: actor.orgId,
-      eventType: 'inventory.critical_shortage',
-      severity: stock.availableQty === 0 ? 'critical' : 'high',
-      title: `Shortage Alert: ${stock.itemName}`,
-      message: `Available quantity (${stock.availableQty} ${stock.unit}) dropped below minimum safety threshold (${stock.minStock}).`,
-      entityType: 'inventory',
-      entityId: stock.id,
-      channel: 'in_app',
-      mode: stock.mode,
-    });
+  // Reflect ordered qty in inTransitQty WITHOUT increasing availableQty until verified
+  for (const it of order.items) {
+    const stock = store.state.inventory.find(
+      (s) => s.warehouseId === wh.id && s.sku === it.sku && s.mode === wh.mode
+    );
+    if (stock) {
+      stock.inTransitQty += it.orderedQty;
+      stock.updatedAt = now;
+    }
   }
 
-  eventBus.publish({
-    event_type: stock.availableQty < stock.minStock ? 'inventory.low_stock' : 'inventory.updated',
-    organization_id: actor.orgId,
-    entity_id: stock.id,
-    source: 'inventory-api',
-    mode: stock.mode,
-    payload: { item: stock, movement },
+  store.save();
+  store.addAudit({
+    actor: req.actor!.name,
+    role: req.actor!.role,
+    orgId: req.actor!.orgId,
+    action: 'supply.created',
+    entityType: 'incoming_supply',
+    entityId: order.id,
+    summary: `Registered incoming supply ${order.trackingReference} from ${order.supplier} (${order.items.length} line(s))`,
+    mode: order.mode,
   });
 
-  res.status(201).json({ movement, item: stock });
+  res.status(201).json({ supply: order });
+});
+
+api.get('/supplies/incoming/:id', (req, res) => {
+  const id = getParam(req.params.id);
+  const supply = store.state.incomingSupplies.find((s) => s.id === id);
+  if (!supply) return res.status(404).json({ error: 'Incoming supply order not found' });
+  res.json({ supply });
+});
+
+api.post('/supplies/incoming/:id/receive', requirePermission('supply:manage'), (req: AuthedRequest, res) => {
+  const id = getParam(req.params.id);
+  const schema = z.object({
+    items: z
+      .array(
+        z.object({
+          sku: z.string().min(1),
+          receivedQty: z.number().int().min(0),
+          damagedQty: z.number().int().min(0).optional().default(0),
+          lotNumber: z.string().optional(),
+          expiryDate: z.string().nullable().optional(),
+        })
+      )
+      .min(1),
+    discrepancyNotes: z.string().max(600).optional(),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Invalid receive supply payload', details: parsed.error.flatten() });
+  }
+  try {
+    const supply = receiveIncomingSupply({
+      supplyId: id,
+      receivedItems: parsed.data.items,
+      discrepancyNotes: parsed.data.discrepancyNotes,
+      actor: { name: req.actor!.name, role: req.actor!.role, orgId: req.actor!.orgId },
+    });
+    res.json({ supply });
+  } catch (err) {
+    return handleInventoryError(res, err);
+  }
+});
+
+api.post('/supplies/incoming/:id/verify', requirePermission('supply:manage'), (req: AuthedRequest, res) => {
+  const id = getParam(req.params.id);
+  const notes = req.body?.notes ? String(req.body.notes) : undefined;
+  try {
+    const result = verifyIncomingSupply({
+      supplyId: id,
+      notes,
+      actor: { name: req.actor!.name, role: req.actor!.role, orgId: req.actor!.orgId },
+    });
+    res.json({ supply: result.order, movements: result.movements, createdBatches: result.createdBatches });
+  } catch (err) {
+    return handleInventoryError(res, err);
+  }
 });
 
 // ============================================================================
