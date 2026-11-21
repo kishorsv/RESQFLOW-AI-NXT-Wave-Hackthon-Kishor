@@ -24,6 +24,8 @@ import type {
   Incident,
   InventoryStock,
   ReliefRequest,
+  RouteHazardReport,
+  Vehicle,
   Warehouse,
   WeatherObservation,
 } from '../../shared/types';
@@ -35,6 +37,7 @@ interface EmergencyMapViewProps {
   inventory?: InventoryStock[];
   reliefRequests: ReliefRequest[];
   dispatches: Dispatch[];
+  vehicles?: Vehicle[];
   mapsQuotaExceeded: boolean;
   onNavigate?: (view: string) => void;
 }
@@ -54,7 +57,7 @@ function isValidCoord(lat: unknown, lng: unknown): boolean {
   );
 }
 
-// Draws route polylines cleanly on the active Google Map instance
+// Draws primary (risk-coded) and dashed alternative route polylines on the active Google Map instance
 const RoutePolylinesOverlay: React.FC<{ dispatches: Dispatch[]; visible: boolean }> = ({
   dispatches,
   visible,
@@ -66,14 +69,52 @@ const RoutePolylinesOverlay: React.FC<{ dispatches: Dispatch[]; visible: boolean
     if (!map || !visible || !g?.maps?.Polyline) return;
     const polylines: { setMap: (m: unknown) => void }[] = [];
     for (const d of dispatches) {
+      if (d.route?.alternatives && d.route.alternatives.length > 1) {
+        for (let idx = 1; idx < d.route.alternatives.length; idx++) {
+          const alt = d.route.alternatives[idx];
+          const altPath = (alt.geometry || []).filter((pt) => isValidCoord(pt.lat, pt.lng));
+          if (altPath.length < 2) continue;
+          const altPoly = new g.maps.Polyline({
+            path: altPath,
+            geodesic: true,
+            strokeColor: '#94a3b8',
+            strokeOpacity: 0,
+            strokeWeight: 3,
+            icons: [
+              {
+                icon: {
+                  path: 'M 0,-1 0,1',
+                  strokeOpacity: 0.75,
+                  scale: 3,
+                  strokeColor: '#94a3b8',
+                },
+                offset: '0',
+                repeat: '14px',
+              },
+            ],
+            map,
+          });
+          polylines.push(altPoly);
+        }
+      }
+
       if (d.route?.geometry && d.route.geometry.length >= 2) {
         const validPath = d.route.geometry.filter((pt) => isValidCoord(pt.lat, pt.lng));
         if (validPath.length < 2) continue;
+        const riskBand = d.route.riskAssessment?.riskBand;
+        const strokeColor =
+          riskBand === 'BLOCKED'
+            ? '#ef4444'
+            : riskBand === 'HIGH'
+            ? '#f97316'
+            : riskBand === 'MODERATE'
+            ? '#eab308'
+            : '#06b6d4';
         const poly = new g.maps.Polyline({
           path: validPath,
           geodesic: true,
-          strokeColor: '#06b6d4',
-          strokeOpacity: 0.9,
+          strokeColor,
+          strokeOpacity: 0.92,
           strokeWeight: 4,
           map,
         });
@@ -93,6 +134,8 @@ type SelectedMarker =
   | { kind: 'warehouse'; item: Warehouse }
   | { kind: 'request'; item: ReliefRequest }
   | { kind: 'dispatch'; item: Dispatch }
+  | { kind: 'hazard'; item: RouteHazardReport }
+  | { kind: 'vehicle'; item: Vehicle }
   | null;
 
 export const EmergencyMapView: React.FC<EmergencyMapViewProps> = ({
@@ -102,6 +145,7 @@ export const EmergencyMapView: React.FC<EmergencyMapViewProps> = ({
   inventory = [],
   reliefRequests,
   dispatches,
+  vehicles = [],
   mapsQuotaExceeded,
   onNavigate,
 }) => {
@@ -111,7 +155,10 @@ export const EmergencyMapView: React.FC<EmergencyMapViewProps> = ({
     requests: true,
     dispatches: true,
     routes: true,
+    hazards: true,
+    vehicles: true,
   });
+  const [hazards, setHazards] = useState<RouteHazardReport[]>([]);
 
   // Phase 3 Multi-Facet Map Filters + Phase 4 Inventory Resource Layer Filter
   const [typeFilter, setTypeFilter] = useState<string>('all');
@@ -192,6 +239,16 @@ export const EmergencyMapView: React.FC<EmergencyMapViewProps> = ({
     [dispatches]
   );
 
+  const validHazards = useMemo(
+    () => hazards.filter((h) => h.active && isValidCoord(h.lat, h.lng)),
+    [hazards]
+  );
+
+  const validVehicles = useMemo(
+    () => vehicles.filter((v) => isValidCoord(v.lat, v.lng)),
+    [vehicles]
+  );
+
   const defaultCenter = useMemo(() => {
     if (filteredIncidents[0]) return { lat: filteredIncidents[0].lat, lng: filteredIncidents[0].lng };
     if (validWarehouses[0]) return { lat: validWarehouses[0].lat, lng: validWarehouses[0].lng };
@@ -217,6 +274,20 @@ export const EmergencyMapView: React.FC<EmergencyMapViewProps> = ({
     queryWeatherAt(defaultCenter.lat, defaultCenter.lng, filteredIncidents[0]?.region || 'Operations Sector');
   }, [mode]);
 
+  useEffect(() => {
+    let active = true;
+    apiRequest<{ hazards: RouteHazardReport[] }>(`/routes/hazards?mode=${mode}`)
+      .then((res) => {
+        if (active) setHazards(res.hazards || []);
+      })
+      .catch(() => {
+        if (active) setHazards([]);
+      });
+    return () => {
+      active = false;
+    };
+  }, [mode, dispatches]);
+
   const canRenderGoogleMap = Boolean(GOOGLE_MAPS_API_KEY) && !mapsQuotaExceeded;
 
   return (
@@ -227,7 +298,7 @@ export const EmergencyMapView: React.FC<EmergencyMapViewProps> = ({
             Live Emergency Map &amp; Geospatial Operations
           </h1>
           <p className="text-xs text-slate-500 dark:text-slate-400">
-            Google Maps Platform tactical view · Phase 3 risk-filtered markers &amp; live Open-Meteo sector intelligence
+            Google Maps Platform tactical view · Phase 5 route risk polylines, road hazards, fleet positions &amp; Open-Meteo telemetry
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2 text-xs">
@@ -237,6 +308,8 @@ export const EmergencyMapView: React.FC<EmergencyMapViewProps> = ({
               ['warehouses', 'Warehouses', validWarehouses.length],
               ['requests', 'Relief Requests', validRequests.length],
               ['dispatches', 'Dispatches', validDispatches.length],
+              ['vehicles', 'Fleet', validVehicles.length],
+              ['hazards', 'Road Hazards', validHazards.length],
               ['routes', 'Route Polylines', dispatches.filter((d) => d.route).length],
             ] as const
           ).map(([key, label, count]) => (
@@ -472,6 +545,48 @@ export const EmergencyMapView: React.FC<EmergencyMapViewProps> = ({
                     </AdvancedMarker>
                   ))}
 
+                {layers.vehicles &&
+                  validVehicles.map((veh) => (
+                    <AdvancedMarker
+                      key={veh.id}
+                      position={{ lat: veh.lat!, lng: veh.lng! }}
+                      title={`${veh.callsign} (${veh.status})`}
+                      onClick={() => setSelected({ kind: 'vehicle', item: veh })}
+                    >
+                      <div
+                        className={`w-6 h-6 rounded-md border-2 border-white shadow-md text-white flex items-center justify-center ${
+                          veh.status === 'maintenance' || veh.status === 'unavailable'
+                            ? 'bg-slate-600'
+                            : veh.status === 'available'
+                            ? 'bg-sky-600'
+                            : 'bg-indigo-600'
+                        }`}
+                      >
+                        <Truck className="w-3 h-3" />
+                      </div>
+                    </AdvancedMarker>
+                  ))}
+
+                {layers.hazards &&
+                  validHazards.map((hz) => (
+                    <AdvancedMarker
+                      key={hz.id}
+                      position={{ lat: hz.lat, lng: hz.lng }}
+                      title={`${hz.type.replace(/_/g, ' ')} — ${hz.description}`}
+                      onClick={() => setSelected({ kind: 'hazard', item: hz })}
+                    >
+                      <div
+                        className={`w-7 h-7 rounded-full border-2 border-white shadow-lg text-white flex items-center justify-center ${
+                          hz.type === 'closure' || hz.severity === 'critical'
+                            ? 'bg-red-700'
+                            : 'bg-amber-600'
+                        }`}
+                      >
+                        <AlertTriangle className="w-3.5 h-3.5" />
+                      </div>
+                    </AdvancedMarker>
+                  ))}
+
                 {selected && (
                   <InfoWindow
                     position={
@@ -480,12 +595,23 @@ export const EmergencyMapView: React.FC<EmergencyMapViewProps> = ({
                             lat: selected.item.currentLat ?? selected.item.destinationLat,
                             lng: selected.item.currentLng ?? selected.item.destinationLng,
                           }
+                        : selected.kind === 'vehicle'
+                        ? {
+                            lat: selected.item.lat ?? defaultCenter.lat,
+                            lng: selected.item.lng ?? defaultCenter.lng,
+                          }
                         : { lat: selected.item.lat, lng: selected.item.lng }
                     }
                     onCloseClick={() => setSelected(null)}
                   >
                     <div className="text-slate-900 max-w-xs space-y-1 p-1">
-                      <div className="text-[11px] font-mono uppercase text-cyan-700">{selected.kind}</div>
+                      <div className="text-[11px] font-mono uppercase text-cyan-700">
+                        {selected.kind === 'hazard'
+                          ? 'road hazard'
+                          : selected.kind === 'vehicle'
+                          ? 'fleet vehicle'
+                          : selected.kind}
+                      </div>
                       <div className="text-sm font-semibold">
                         {selected.kind === 'incident'
                           ? selected.item.title
@@ -493,6 +619,10 @@ export const EmergencyMapView: React.FC<EmergencyMapViewProps> = ({
                           ? selected.item.name
                           : selected.kind === 'request'
                           ? selected.item.locationName
+                          : selected.kind === 'hazard'
+                          ? `${selected.item.type.replace(/_/g, ' ').toUpperCase()} (${selected.item.severity})`
+                          : selected.kind === 'vehicle'
+                          ? selected.item.callsign
                           : selected.item.vehicleCallsign}
                       </div>
                       <div className="text-xs text-slate-600 space-y-0.5">
@@ -513,7 +643,45 @@ export const EmergencyMapView: React.FC<EmergencyMapViewProps> = ({
                           `${selected.item.status.toUpperCase()} · ${selected.item.region}`}
                         {selected.kind === 'request' &&
                           `Priority ${selected.item.priorityScore}/100 (${selected.item.priorityCategory}) · ${selected.item.status}`}
-                        {selected.kind === 'dispatch' && `${selected.item.status} · ${selected.item.gpsLabel}`}
+                        {selected.kind === 'dispatch' && (
+                          <>
+                            <div>
+                              {selected.item.status} · Tracking: {selected.item.trackingStatus || selected.item.gpsLabel}
+                            </div>
+                            {selected.item.route?.riskAssessment && (
+                              <div>
+                                Route Risk: {selected.item.route.riskAssessment.riskBand} —{' '}
+                                {selected.item.route.riskAssessment.safetyNotice}
+                              </div>
+                            )}
+                          </>
+                        )}
+                        {selected.kind === 'vehicle' && (
+                          <>
+                            <div>
+                              {selected.item.vehicleType.replace(/_/g, ' ')} · Status: {selected.item.status}
+                            </div>
+                            <div>
+                              GPS Source:{' '}
+                              {selected.item.gpsSource === 'authorized_device'
+                                ? 'Authorized Device Telemetry'
+                                : selected.item.gpsSource === 'simulated_demo'
+                                ? 'DEMO SIMULATION (Not Live GPS)'
+                                : selected.item.gpsSource === 'last_known'
+                                ? 'Last Known Position (Not Live)'
+                                : 'GPS Unavailable'}
+                            </div>
+                          </>
+                        )}
+                        {selected.kind === 'hazard' && (
+                          <>
+                            <div>{selected.item.description}</div>
+                            <div>
+                              Radius: {selected.item.radiusKm} km · Source: {selected.item.source} ·{' '}
+                              {selected.item.verified ? 'Verified' : 'Unverified'}
+                            </div>
+                          </>
+                        )}
                       </div>
                     </div>
                   </InfoWindow>

@@ -1486,7 +1486,7 @@ export function computeOperationalPredictions(mode: DataMode): PredictionRecord[
 // 7. REAL ROUTE OPTIMIZATION ENGINE (OSRM + Google Routes API v2 + Fallback)
 // ============================================================================
 
-function decodePolyline(encoded: string): { lat: number; lng: number }[] {
+export function decodePolyline(encoded: string): { lat: number; lng: number }[] {
   const points: { lat: number; lng: number }[] = [];
   let index = 0;
   let lat = 0;

@@ -230,6 +230,31 @@ export default function App() {
     }
   }, [mode]);
 
+  // Targeted Phase 5 logistics slice refresh for allocation/fleet/route/dispatch/delivery real-time events
+  const refreshLogisticsSlice = useCallback(async () => {
+    try {
+      const [alloc, veh, dsp, req, inv, alrt, notif] = await Promise.all([
+        apiRequest<{ allocations: Allocation[] }>(`/allocations?mode=${mode}`),
+        apiRequest<{ vehicles: Vehicle[] }>(`/vehicles?mode=${mode}`),
+        apiRequest<{ dispatches: Dispatch[] }>(`/dispatches?mode=${mode}`),
+        apiRequest<{ requests: ReliefRequest[] }>(`/relief-requests?mode=${mode}`),
+        apiRequest<{ inventory: InventoryStock[]; movements: StockMovement[] }>(`/inventory?mode=${mode}`),
+        apiRequest<{ alerts: AlertRecord[] }>(`/alerts?mode=${mode}`),
+        apiRequest<{ notifications: AppNotification[] }>(`/notifications?mode=${mode}`),
+      ]);
+      setAllocations(alloc.allocations);
+      setVehicles(veh.vehicles);
+      setDispatches(dsp.dispatches);
+      setRequests(req.requests);
+      setInventory(inv.inventory);
+      setMovements(inv.movements);
+      setAlerts(alrt.alerts);
+      setNotifications(notif.notifications);
+    } catch (err) {
+      console.error('Failed to refresh logistics real-time slice:', err);
+    }
+  }, [mode]);
+
   useEffect(() => {
     fetchAllData();
   }, [fetchAllData]);
@@ -239,6 +264,15 @@ export default function App() {
     if (ev.mode !== mode) return;
     if (ev.event_type.startsWith('inventory.') || ev.event_type.startsWith('warehouse.')) {
       refreshInventorySlice();
+    } else if (
+      ev.event_type.startsWith('dispatch.') ||
+      ev.event_type.startsWith('allocation.') ||
+      ev.event_type.startsWith('delivery.') ||
+      ev.event_type.startsWith('fleet.') ||
+      ev.event_type.startsWith('route.') ||
+      ev.event_type.startsWith('vehicle.')
+    ) {
+      refreshLogisticsSlice();
     } else {
       fetchAllData();
     }
@@ -546,6 +580,7 @@ export default function App() {
                 inventory={inventory}
                 reliefRequests={requests}
                 dispatches={dispatches}
+                vehicles={vehicles}
                 mapsQuotaExceeded={mapsQuotaExceeded}
                 onNavigate={setActiveView}
               />
@@ -592,6 +627,7 @@ export default function App() {
                 allocations={allocations}
                 requests={requests}
                 vehicles={vehicles}
+                warehouses={warehouses}
                 onRefresh={fetchAllData}
                 onNavigate={setActiveView}
               />
@@ -603,6 +639,8 @@ export default function App() {
                 initialTab={activeView}
                 warehouses={warehouses}
                 incidents={incidents}
+                requests={requests}
+                allocations={allocations}
                 vehicles={vehicles}
                 dispatches={dispatches}
                 onRefresh={fetchAllData}

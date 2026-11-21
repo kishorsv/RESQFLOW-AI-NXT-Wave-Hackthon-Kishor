@@ -101,9 +101,31 @@ export type VehicleStatus =
   | 'loading'
   | 'dispatched'
   | 'in_transit'
+  | 'en_route'
+  | 'delivering'
+  | 'returning'
   | 'delayed'
   | 'completed'
+  | 'maintenance'
   | 'unavailable';
+
+export type VehicleType =
+  | 'heavy_truck'
+  | 'light_van'
+  | 'ambulance'
+  | 'relief_truck'
+  | 'cargo_truck'
+  | 'pickup'
+  | 'rescue_vehicle'
+  | 'water_tanker'
+  | 'bus'
+  | 'utility_vehicle'
+  | 'motorcycle'
+  | 'boat'
+  | 'rescue_boat'
+  | 'helicopter'
+  | '4x4_utility'
+  | 'other';
 
 export type DispatchStatus =
   | 'dispatch_created'
@@ -114,7 +136,46 @@ export type DispatchStatus =
   | 'arrived'
   | 'delivered'
   | 'delivery_failed'
-  | 'cancelled';
+  | 'cancelled'
+  | 'DRAFT'
+  | 'PENDING_APPROVAL'
+  | 'APPROVED'
+  | 'REJECTED'
+  | 'LOADING'
+  | 'DISPATCHED'
+  | 'EN_ROUTE'
+  | 'ARRIVED'
+  | 'DELIVERING'
+  | 'DELIVERED'
+  | 'PARTIALLY_DELIVERED'
+  | 'COMPLETED'
+  | 'FAILED'
+  | 'DELAYED'
+  | 'RETURNING'
+  | 'CANCELLED';
+
+export type DriverStatus = 'Available' | 'Assigned' | 'On Duty' | 'Off Duty' | 'Unavailable';
+
+export type AllocationPriorityLevel = 'LOW' | 'NORMAL' | 'HIGH' | 'URGENT' | 'CRITICAL';
+
+export type RouteStatus =
+  | 'ROUTE_AVAILABLE'
+  | 'ROUTE_UNAVAILABLE'
+  | 'ROUTE_STALE'
+  | 'ROUTE_REQUIRES_REVIEW';
+
+export type RouteRiskBand = 'UNKNOWN' | 'LOW' | 'MODERATE' | 'HIGH' | 'BLOCKED';
+
+export type EtaStatus = 'ON_TIME' | 'AT_RISK' | 'DELAYED' | 'UNKNOWN';
+
+export type DeliveryStatus =
+  | 'PENDING'
+  | 'DELIVERED'
+  | 'PARTIALLY_DELIVERED'
+  | 'FAILED'
+  | 'RETURNED';
+
+export type TrackingStatus = 'LIVE_GPS' | 'STALE' | 'UNAVAILABLE' | 'SIMULATED_DEMO';
 
 export type RiskBand = 'Low' | 'Guarded' | 'Elevated' | 'High' | 'Critical';
 
@@ -725,10 +786,35 @@ export interface WarehouseMatchRecommendation {
   reason: string;
 }
 
+export interface AllocationPriorityResult {
+  score: number;
+  band: AllocationPriorityLevel;
+  reasoning: string[];
+  evidence: string[];
+  missingInformation: string[];
+  fairnessAgingBoost: number;
+  waitingHours: number;
+  timestamp: string;
+  scoreVersion: string;
+}
+
+export interface AllocationAlternative {
+  warehouseId: string;
+  warehouseName: string;
+  warehouseStatus: WarehouseStatus;
+  fulfillableQty: number;
+  distanceKm: number;
+  estimatedDurationMin: number | null;
+  hasAvailableVehicle: boolean;
+  score: number;
+  reason: string;
+}
+
 export interface AllocationLineItem {
   warehouseId: string;
   warehouseName: string;
   stockId: string;
+  sku?: string;
   itemName: string;
   category: ResourceCategory;
   quantity: number;
@@ -736,6 +822,7 @@ export interface AllocationLineItem {
   distanceKm: number;
   estimatedEtaMin: number | null;
   candidateScore: number;
+  expiryRiskNote?: string | null;
 }
 
 export interface Allocation {
@@ -746,6 +833,7 @@ export interface Allocation {
   splitAllocation: boolean;
   items: AllocationLineItem[];
   unmetItems: { category: ResourceCategory; itemName: string; quantity: number; unit: string }[];
+  fulfillmentPct?: number;
   recommendedVehicleId: string | null;
   totalDistanceKm: number;
   estimatedDurationMin: number | null;
@@ -754,6 +842,11 @@ export interface Allocation {
   explanation: string;
   constraints: string[];
   warnings: string[];
+  alternatives?: AllocationAlternative[];
+  priorityResult?: AllocationPriorityResult;
+  reservationIds?: string[];
+  dataFreshness?: FreshnessStatus;
+  fairnessNotes?: string[];
   confidence: number;
   requiresApproval: true;
   approvedBy?: string;
@@ -764,39 +857,183 @@ export interface Allocation {
   updatedAt: string;
 }
 
+export interface VehicleHistoryEntry {
+  id: string;
+  timestamp: string;
+  actor: string;
+  action: string;
+  previousStatus?: VehicleStatus;
+  newStatus?: VehicleStatus;
+  dispatchId?: string | null;
+  note?: string;
+}
+
 export interface Vehicle {
   id: string;
+  registrationNumber?: string;
   callsign: string;
-  vehicleType: 'heavy_truck' | 'light_van' | 'ambulance' | 'rescue_boat' | 'helicopter' | '4x4_utility';
+  name?: string;
+  vehicleType: VehicleType;
   orgId: string;
   warehouseId: string;
   capacityKg: number;
   capacityUnits: number;
+  capacityUnit?: string;
   status: VehicleStatus;
+  driverId?: string | null;
   driverTeam: string;
+  driverContact?: string;
+  fuelPct?: number | null;
+  maintenanceStatus?: 'operational' | 'due_soon' | 'in_maintenance' | 'out_of_service';
+  equipment?: string[];
+  lastServiceDate?: string | null;
   lat: number | null;
   lng: number | null;
   lastLocationAt: string | null;
   gpsSource: 'authorized_device' | 'last_known' | 'simulated_demo' | 'unavailable';
   assignedDispatchId: string | null;
+  history?: VehicleHistoryEntry[];
   mode: DataMode;
+  createdAt?: string;
   updatedAt: string;
+}
+
+export interface Driver {
+  id: string;
+  name: string;
+  contact: string;
+  contactMasked: string;
+  orgId: string;
+  status: DriverStatus;
+  assignedVehicleId: string | null;
+  assignedDispatchId: string | null;
+  certifications: string[];
+  lastKnownLat: number | null;
+  lastKnownLng: number | null;
+  lastLocationAt: string | null;
+  assignmentHistory: {
+    id: string;
+    timestamp: string;
+    action: string;
+    vehicleId?: string | null;
+    dispatchId?: string | null;
+    actor: string;
+  }[];
+  mode: DataMode;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface RouteHazardReport {
+  id: string;
+  type: 'closure' | 'flood' | 'landslide' | 'bridge_damage' | 'severe_weather' | 'debris' | 'other';
+  severity: Severity;
+  lat: number;
+  lng: number;
+  radiusKm: number;
+  description: string;
+  source: string;
+  verified: boolean;
+  reportedBy: string;
+  active: boolean;
+  mode: DataMode;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface RouteRiskAssessment {
+  riskBand: RouteRiskBand;
+  hazards: {
+    id: string;
+    type: string;
+    severity: string;
+    description: string;
+    distanceFromRouteKm: number;
+    source: string;
+    verified: boolean;
+  }[];
+  source: string;
+  sourceTimestamp: string;
+  confidence: number | null;
+  missingInformation: string[];
+  lastVerificationTime: string | null;
+  safetyNotice: string;
+}
+
+export interface RouteAlternativeSummary {
+  id: string;
+  label: string;
+  distanceKm: number;
+  durationMin: number | null;
+  deltaDistanceKm: number;
+  deltaDurationMin: number | null;
+  geometry: { lat: number; lng: number }[];
+  riskBand: RouteRiskBand;
+  hazardsCount: number;
+  selectionReason: string;
 }
 
 export interface RouteResult {
   id: string;
-  provider: 'osrm' | 'google_routes_v2' | 'haversine_fallback';
+  provider: 'osrm' | 'google_routes_v2' | 'openrouteservice' | 'haversine_fallback' | 'unavailable';
+  routeStatus?: RouteStatus;
   origin: { lat: number; lng: number; label: string };
   destination: { lat: number; lng: number; label: string };
   waypoints: { lat: number; lng: number; label: string; order: number; etaMin?: number }[];
+  vehicleType?: VehicleType;
   distanceKm: number;
   durationMin: number | null;
   geometry: { lat: number; lng: number }[];
   instructions: string[];
   roadConditionsNotice: string;
   alternativesCount: number;
+  alternatives?: RouteAlternativeSummary[];
+  riskAssessment?: RouteRiskAssessment;
   timestamp: string;
+  expiresAt?: string;
+  cacheHit?: boolean;
   freshnessStatus: FreshnessStatus;
+}
+
+export interface DispatchItemRecord {
+  stockId: string;
+  sku?: string;
+  itemName: string;
+  category: ResourceCategory;
+  quantity: number;
+  deliveredQty: number;
+  damagedQty: number;
+  unit: string;
+  warehouseId: string;
+  warehouseName: string;
+}
+
+export interface DispatchPlan {
+  id: string;
+  requestId: string;
+  incidentId: string;
+  allocationId: string | null;
+  priorityLevel: AllocationPriorityLevel;
+  warehouseId: string;
+  warehouseName: string;
+  vehicleId: string | null;
+  vehicleCallsign: string | null;
+  driverId: string | null;
+  driverName: string | null;
+  items: DispatchItemRecord[];
+  totalUnits: number;
+  estimatedWeightKg: number;
+  vehicleCapacityOk: boolean;
+  capacityWarning: string | null;
+  route: RouteResult | null;
+  routeRisk: RouteRiskAssessment | null;
+  deliveryDeadline: string | null;
+  estimatedArrivalAt: string | null;
+  etaStatus: EtaStatus;
+  feasibilityWarnings: string[];
+  readyForApproval: boolean;
+  mode: DataMode;
+  createdAt: string;
 }
 
 export interface Dispatch {
@@ -808,18 +1045,95 @@ export interface Dispatch {
   warehouseName: string;
   vehicleId: string;
   vehicleCallsign: string;
+  driverId?: string | null;
+  driverName?: string | null;
+  priorityLevel?: AllocationPriorityLevel;
   destinationName: string;
   destinationLat: number;
   destinationLng: number;
+  items?: DispatchItemRecord[];
+  reservationIds?: string[];
   status: DispatchStatus;
+  approvalStatus?: 'pending_approval' | 'approved' | 'rejected';
+  approvedBy?: string | null;
+  approvedAt?: string | null;
+  rejectedBy?: string | null;
+  rejectionReason?: string | null;
+  deliveryDeadline?: string | null;
+  initialEtaMin?: number | null;
+  currentEtaMin?: number | null;
+  etaStatus?: EtaStatus;
+  etaHistory?: { timestamp: string; etaMin: number | null; etaStatus: EtaStatus; reason: string }[];
+  actualDepartureAt?: string | null;
+  actualArrivalAt?: string | null;
+  deliveredAt?: string | null;
   route: RouteResult | null;
+  routeRisk?: RouteRiskAssessment | null;
   currentLat: number | null;
   currentLng: number | null;
+  lastLocationAt?: string | null;
+  trackingStatus?: TrackingStatus;
   gpsLabel: string;
+  locationHistory?: { lat: number; lng: number; timestamp: string; source: string; speedKmh?: number | null }[];
+  deliveryConfirmationId?: string | null;
   events: { id: string; status: DispatchStatus; note: string; actor: string; timestamp: string }[];
   mode: DataMode;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface DeliveryItemRecord {
+  stockId: string;
+  sku?: string;
+  itemName: string;
+  category: ResourceCategory;
+  dispatchedQty: number;
+  deliveredQty: number;
+  damagedQty: number;
+  remainingQty: number;
+  unit: string;
+}
+
+export interface DeliveryConfirmation {
+  id: string;
+  dispatchId: string;
+  requestId: string;
+  incidentId: string;
+  allocationId: string;
+  warehouseId: string;
+  items: DeliveryItemRecord[];
+  status: DeliveryStatus;
+  recipientName: string;
+  recipientOrg: string;
+  recipientRole?: string;
+  notes: string;
+  proofRef?: string | null;
+  confirmedBy: string;
+  confirmedAt: string;
+  verifiedBy?: string | null;
+  verifiedAt?: string | null;
+  discrepancyNotes?: string | null;
+  mode: DataMode;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface LogisticsAIAdvisory {
+  id: string;
+  summary: string;
+  recommended_action: string;
+  allocation_explanation: string;
+  warehouse_comparison: string[];
+  route_comparison: string[];
+  risks: string[];
+  constraints: string[];
+  missing_data: string[];
+  evidence_references: string[];
+  confidence: number | null;
+  model_used: string;
+  requires_human_approval: true;
+  timestamp: string;
+  mode: DataMode;
 }
 
 export interface AppNotification {

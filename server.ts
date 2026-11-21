@@ -44,6 +44,7 @@ import { eventBus } from './server/events.ts';
 import {
   analyzeMedia,
   attachLiveVoiceBridge,
+  generateLogisticsAdvisory,
   generateMusic,
   generateOrAnimateVideo,
   generateOrEditImage,
@@ -82,6 +83,35 @@ import {
   verifyIncomingSupply,
   withStockLock,
 } from './server/inventoryEngine.ts';
+import {
+  approveDispatchWorkflow,
+  assignDriverToVehicle,
+  cancelDispatchWorkflow,
+  computeAllocationPriority,
+  computeDeliveryPerformance,
+  computeLogisticsOverview,
+  confirmDeliveryWorkflow,
+  createDriverRecord,
+  createPendingDispatch,
+  createVehicleRecord,
+  editAllocationProposal,
+  evaluateRouteRisk,
+  getDispatchTrackingSnapshot,
+  LogisticsError,
+  optimizeMultiWarehouseAllocation,
+  optimizeRouteWithAlternatives,
+  planDispatch,
+  recordDispatchGpsUpdate,
+  rejectDispatchWorkflow,
+  reportRouteHazard,
+  sanitizeDriverForRole,
+  sanitizeVehicleForRole,
+  transitionDispatchStage,
+  updateDriverRecord,
+  updateVehicleRecord,
+  updateVehicleStatus,
+  verifyDeliveryConfirmation,
+} from './server/logisticsEngine.ts';
 import { attachActor, AuthedRequest, rateLimit, requirePermission } from './server/rbac.ts';
 import { store } from './server/store.ts';
 
@@ -3201,12 +3231,99 @@ api.post('/supplies/incoming/:id/verify', requirePermission('supply:manage'), (r
 });
 
 // ============================================================================
-// 7. ALLOCATIONS (MULTI-WAREHOUSE SPLIT + HUMAN APPROVAL + ATOMIC RESERVE)
+// 7. PHASE 5 ALLOCATIONS (SMART MULTI-WAREHOUSE + PRIORITY + FAIRNESS + RESERVE)
 // ============================================================================
+
+function handleLogisticsError(res: express.Response, err: unknown) {
+  if (err instanceof LogisticsError) {
+    return res.status(err.statusCode).json({ error: err.message });
+  }
+  if (err instanceof InventoryEngineError) {
+    return res.status(err.statusCode).json({ error: err.message });
+  }
+  return res.status(500).json({ error: err instanceof Error ? err.message : 'Logistics engine error' });
+}
+
+const VehicleTypeEnum = z.enum([
+  'heavy_truck',
+  'light_van',
+  'ambulance',
+  'relief_truck',
+  'cargo_truck',
+  'pickup',
+  'rescue_vehicle',
+  'water_tanker',
+  'bus',
+  'utility_vehicle',
+  'motorcycle',
+  'boat',
+  'rescue_boat',
+  'helicopter',
+  '4x4_utility',
+  'other',
+]);
+
+const VehicleStatusEnum = z.enum([
+  'available',
+  'assigned',
+  'loading',
+  'dispatched',
+  'in_transit',
+  'en_route',
+  'delivering',
+  'returning',
+  'delayed',
+  'completed',
+  'maintenance',
+  'unavailable',
+]);
+
+const DriverStatusEnum = z.enum(['Available', 'Assigned', 'On Duty', 'Off Duty', 'Unavailable']);
 
 api.get('/allocations', (req, res) => {
   const mode = parseMode(req.query.mode);
-  res.json({ allocations: store.state.allocations.filter((a) => a.mode === mode) });
+  const statusFilter = req.query.status ? String(req.query.status) : null;
+  const requestId = req.query.requestId ? String(req.query.requestId) : null;
+  const incidentId = req.query.incidentId ? String(req.query.incidentId) : null;
+  const list = store.state.allocations.filter((a) => {
+    if (a.mode !== mode) return false;
+    if (statusFilter && a.status !== statusFilter) return false;
+    if (requestId && a.requestId !== requestId) return false;
+    if (incidentId && a.incidentId !== incidentId) return false;
+    return true;
+  });
+  res.json({ allocations: list });
+});
+
+api.get('/allocations/priority/:requestId', (req, res) => {
+  try {
+    const priority = computeAllocationPriority(getParam(req.params.requestId));
+    res.json({ priority });
+  } catch (err) {
+    return handleLogisticsError(res, err);
+  }
+});
+
+api.post('/allocations/optimize', requirePermission('allocation:recommend'), async (req: AuthedRequest, res) => {
+  const schema = z.object({
+    requestId: z.string().min(1),
+    allowSplit: z.boolean().optional(),
+    preferredWarehouseIds: z.array(z.string()).optional(),
+    maxWarehouses: z.number().int().min(1).max(6).optional(),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Invalid allocation optimize payload', details: parsed.error.flatten() });
+  }
+  try {
+    const allocation = await optimizeMultiWarehouseAllocation({
+      ...parsed.data,
+      actor: { name: req.actor!.name, role: req.actor!.role, orgId: req.actor!.orgId },
+    });
+    res.status(201).json({ allocation });
+  } catch (err) {
+    return handleLogisticsError(res, err);
+  }
 });
 
 api.post('/allocations/recommend', requirePermission('allocation:recommend'), async (req: AuthedRequest, res) => {
@@ -3214,30 +3331,100 @@ api.post('/allocations/recommend', requirePermission('allocation:recommend'), as
   const reliefReq = store.state.reliefRequests.find((r) => r.id === requestId);
   if (!reliefReq) return res.status(404).json({ error: 'Relief request not found' });
 
-  const allocation = await generateAllocationRecommendation(reliefReq);
-  const actor = req.actor!;
+  try {
+    const allocation = await optimizeMultiWarehouseAllocation({
+      requestId: reliefReq.id,
+      actor: { name: req.actor!.name, role: req.actor!.role, orgId: req.actor!.orgId },
+    });
+    res.status(201).json({ allocation });
+  } catch (err) {
+    // Fallback cleanly to legacy generator if unexpected
+    const allocation = await generateAllocationRecommendation(reliefReq);
+    res.status(201).json({ allocation });
+  }
+});
 
-  store.addAudit({
-    actor: actor.name,
-    role: actor.role,
-    orgId: actor.orgId,
-    action: 'allocation.proposed',
-    entityType: 'allocation',
-    entityId: allocation.id,
-    summary: `Generated ${allocation.splitAllocation ? 'split ' : ''}allocation proposal (${allocation.items.length} line items) for ${reliefReq.locationName}`,
-    mode: allocation.mode,
+api.post('/allocations', requirePermission('allocation:recommend'), async (req: AuthedRequest, res) => {
+  const schema = z.object({
+    requestId: z.string().min(1),
+    items: z
+      .array(
+        z.object({
+          stockId: z.string().min(1),
+          quantity: z.number().int().positive(),
+        })
+      )
+      .min(1),
+    recommendedVehicleId: z.string().nullable().optional(),
+    note: z.string().max(400).optional(),
   });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Invalid manual allocation payload', details: parsed.error.flatten() });
+  }
+  try {
+    const base = await optimizeMultiWarehouseAllocation({
+      requestId: parsed.data.requestId,
+      actor: { name: req.actor!.name, role: req.actor!.role, orgId: req.actor!.orgId },
+    });
+    const edited = editAllocationProposal({
+      allocationId: base.id,
+      items: parsed.data.items,
+      recommendedVehicleId: parsed.data.recommendedVehicleId,
+      note: parsed.data.note || 'Manual operator allocation specification',
+      actor: { name: req.actor!.name, role: req.actor!.role, orgId: req.actor!.orgId },
+    });
+    res.status(201).json({ allocation: edited });
+  } catch (err) {
+    return handleLogisticsError(res, err);
+  }
+});
 
-  eventBus.publish({
-    event_type: 'allocation.recommended',
-    organization_id: actor.orgId,
-    entity_id: allocation.id,
-    source: 'allocation-engine',
-    mode: allocation.mode,
-    payload: { allocation },
+api.get('/allocations/:id', (req, res) => {
+  const id = getParam(req.params.id);
+  const allocation = store.state.allocations.find((a) => a.id === id);
+  if (!allocation) return res.status(404).json({ error: 'Allocation not found' });
+  res.json({ allocation });
+});
+
+api.patch('/allocations/:id', requirePermission('allocation:reallocate'), (req: AuthedRequest, res) => {
+  const id = getParam(req.params.id);
+  const schema = z.object({
+    items: z.array(z.object({ stockId: z.string().min(1), quantity: z.number().int().positive() })).optional(),
+    recommendedVehicleId: z.string().nullable().optional(),
+    note: z.string().max(400).optional(),
   });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Invalid allocation patch payload', details: parsed.error.flatten() });
+  }
+  try {
+    const allocation = editAllocationProposal({
+      allocationId: id,
+      ...parsed.data,
+      actor: { name: req.actor!.name, role: req.actor!.role, orgId: req.actor!.orgId },
+    });
+    res.json({ allocation });
+  } catch (err) {
+    return handleLogisticsError(res, err);
+  }
+});
 
-  res.status(201).json({ allocation });
+api.post('/allocations/:id/recalculate', requirePermission('allocation:reallocate'), async (req: AuthedRequest, res) => {
+  const id = getParam(req.params.id);
+  const existing = store.state.allocations.find((a) => a.id === id);
+  if (!existing) return res.status(404).json({ error: 'Allocation not found' });
+  try {
+    const allocation = await optimizeMultiWarehouseAllocation({
+      requestId: existing.requestId,
+      allowSplit: req.body?.allowSplit,
+      preferredWarehouseIds: req.body?.preferredWarehouseIds,
+      actor: { name: req.actor!.name, role: req.actor!.role, orgId: req.actor!.orgId },
+    });
+    res.status(201).json({ allocation, previousAllocationId: existing.id });
+  } catch (err) {
+    return handleLogisticsError(res, err);
+  }
 });
 
 api.post('/allocations/:id/approve', requirePermission('allocation:approve'), (req: AuthedRequest, res) => {
@@ -3334,6 +3521,7 @@ api.post('/allocations/:id/reserve', requirePermission('allocation:approve'), (r
   const actor = req.actor!;
   const now = new Date().toISOString();
   const movements: StockMovement[] = [];
+  const reservationIds: string[] = [];
 
   for (const line of alloc.items) {
     const stock = store.state.inventory.find((i) => i.id === line.stockId)!;
@@ -3362,6 +3550,39 @@ api.post('/allocations/:id/reserve', requirePermission('allocation:approve'), (r
     store.state.stockMovements.unshift(mov);
     movements.push(mov);
 
+    const resvId = uuidv4();
+    reservationIds.push(resvId);
+    store.state.stockReservations.unshift({
+      id: resvId,
+      requestId: alloc.requestId,
+      incidentId: alloc.incidentId,
+      warehouseId: stock.warehouseId,
+      warehouseName: line.warehouseName,
+      stockId: stock.id,
+      sku: stock.sku,
+      itemName: stock.itemName,
+      category: stock.category,
+      unit: stock.unit,
+      requestedQty: line.quantity,
+      reservedQty: line.quantity,
+      status: 'Allocated',
+      expiresAt: new Date(Date.now() + 24 * 3_600_000).toISOString(),
+      orgId: actor.orgId,
+      reservedBy: actor.name,
+      notes: `Atomic reservation linked to Allocation ${alloc.id.slice(0, 8)}`,
+      auditHistory: [
+        {
+          timestamp: now,
+          actor: actor.name,
+          action: 'reservation.allocated',
+          detail: `Reserved ${line.quantity} ${stock.unit} for allocation ${alloc.id.slice(0, 8)}`,
+        },
+      ],
+      mode: alloc.mode,
+      createdAt: now,
+      updatedAt: now,
+    });
+
     if (stock.availableQty < stock.minStock) {
       store.addNotification({
         dedupKey: `${stock.mode}:inv:shortage:${stock.id}`,
@@ -3380,6 +3601,7 @@ api.post('/allocations/:id/reserve', requirePermission('allocation:approve'), (r
   }
 
   alloc.status = 'reserved';
+  alloc.reservationIds = reservationIds;
   alloc.updatedAt = now;
   const reliefReq = store.state.reliefRequests.find((r) => r.id === alloc.requestId);
   if (reliefReq) {
@@ -3412,98 +3634,483 @@ api.post('/allocations/:id/reserve', requirePermission('allocation:approve'), (r
 });
 
 // ============================================================================
-// 8. ROUTES, VEHICLES & DISPATCH TRACKING
+// 8. PHASE 5 FLEET, DRIVERS, ROUTES, ROUTE RISK, DISPATCHES & DELIVERIES
 // ============================================================================
 
+// --- Routes & Route Risk ---
 api.post('/routes/optimize', async (req, res) => {
   const schema = z.object({
     origin: z.object({ lat: z.number(), lng: z.number(), label: z.string().default('Origin') }),
     destination: z.object({ lat: z.number(), lng: z.number(), label: z.string().default('Destination') }),
     waypoints: z.array(z.object({ lat: z.number(), lng: z.number(), label: z.string().default('Stop') })).optional(),
+    vehicleType: VehicleTypeEnum.optional(),
+    mode: z.enum(['operational', 'demo']).optional(),
+    bypassCache: z.boolean().optional(),
   });
   const parsed = schema.safeParse(req.body);
-  if (!parsed.success) return res.status(400).json({ error: 'Invalid route parameters' });
+  if (!parsed.success) return res.status(400).json({ error: 'Invalid route parameters', details: parsed.error.flatten() });
 
-  const route = await optimizeRoute(parsed.data);
-  res.json({ route });
+  try {
+    const route = await optimizeRouteWithAlternatives(parsed.data);
+    res.json({ route });
+  } catch (err) {
+    return handleLogisticsError(res, err);
+  }
 });
 
-api.get('/vehicles', (req, res) => {
-  const mode = parseMode(req.query.mode);
-  res.json({ vehicles: store.state.vehicles.filter((v) => v.mode === mode) });
-});
-
-api.post('/vehicles', requirePermission('dispatch:create'), (req: AuthedRequest, res) => {
+api.post('/routes/alternatives', async (req, res) => {
   const schema = z.object({
-    callsign: z.string().min(2).max(120),
-    vehicleType: z.enum(['heavy_truck', 'light_van', 'ambulance', 'rescue_boat', 'helicopter', '4x4_utility']),
-    warehouseId: z.string().min(1),
-    capacityKg: z.number().positive(),
-    capacityUnits: z.number().int().positive(),
-    driverTeam: z.string().min(2),
+    origin: z.object({ lat: z.number(), lng: z.number(), label: z.string().default('Origin') }),
+    destination: z.object({ lat: z.number(), lng: z.number(), label: z.string().default('Destination') }),
+    vehicleType: VehicleTypeEnum.optional(),
+    mode: z.enum(['operational', 'demo']).optional(),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: 'Invalid route alternatives parameters' });
+  try {
+    const route = await optimizeRouteWithAlternatives({ ...parsed.data, bypassCache: true });
+    res.json({
+      route,
+      alternatives: route.alternatives || [],
+      alternativesAvailable: (route.alternatives?.length || 0) > 1,
+      notice:
+        (route.alternatives?.length || 0) <= 1
+          ? 'Routing provider returned a single corridor; no fabricated alternatives generated.'
+          : `${route.alternatives?.length} road corridors returned by ${route.provider}.`,
+    });
+  } catch (err) {
+    return handleLogisticsError(res, err);
+  }
+});
+
+api.get('/routes/hazards', (req, res) => {
+  const mode = parseMode(req.query.mode);
+  const activeOnly = req.query.active !== 'false';
+  const hazards = store.state.routeHazards.filter((h) => h.mode === mode && (!activeOnly || h.active));
+  res.json({ hazards });
+});
+
+api.post('/routes/hazards', requirePermission('route:hazard_report'), (req: AuthedRequest, res) => {
+  const schema = z.object({
+    type: z.enum(['closure', 'flood', 'landslide', 'bridge_damage', 'severe_weather', 'debris', 'other']),
+    severity: z.enum(['low', 'medium', 'high', 'critical']),
+    lat: z.number(),
+    lng: z.number(),
+    radiusKm: z.number().positive().max(50).default(1.5),
+    description: z.string().min(4).max(500),
+    source: z.string().max(150).optional(),
+    verified: z.boolean().optional(),
     mode: z.enum(['operational', 'demo']).default('demo'),
   });
   const parsed = schema.safeParse(req.body);
-  if (!parsed.success) return res.status(400).json({ error: 'Invalid vehicle payload' });
-
-  const wh = store.state.warehouses.find((w) => w.id === parsed.data.warehouseId);
-  const now = new Date().toISOString();
-  const vehicle: Vehicle = {
-    id: uuidv4(),
-    ...parsed.data,
-    orgId: req.actor!.orgId,
-    status: 'available',
-    lat: wh?.lat ?? null,
-    lng: wh?.lng ?? null,
-    lastLocationAt: wh ? now : null,
-    gpsSource: parsed.data.mode === 'demo' ? 'simulated_demo' : 'last_known',
-    assignedDispatchId: null,
-    updatedAt: now,
-  };
-  store.state.vehicles.unshift(vehicle);
-  store.save();
-  res.status(201).json({ vehicle });
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Invalid route hazard payload', details: parsed.error.flatten() });
+  }
+  try {
+    const hazard = reportRouteHazard({
+      ...parsed.data,
+      actor: { name: req.actor!.name, role: req.actor!.role, orgId: req.actor!.orgId },
+    });
+    res.status(201).json({ hazard });
+  } catch (err) {
+    return handleLogisticsError(res, err);
+  }
 });
 
+api.get('/routes/:id', (req, res) => {
+  const id = getParam(req.params.id);
+  const route =
+    store.state.routeRecords.find((r) => r.id === id) ||
+    store.state.dispatches.find((d) => d.route?.id === id)?.route;
+  if (!route) return res.status(404).json({ error: 'Route record not found' });
+  res.json({ route });
+});
+
+api.get('/routes/:id/risk', (req, res) => {
+  const id = getParam(req.params.id);
+  const mode = parseMode(req.query.mode);
+  const route =
+    store.state.routeRecords.find((r) => r.id === id) ||
+    store.state.dispatches.find((d) => d.route?.id === id)?.route;
+  if (!route) return res.status(404).json({ error: 'Route record not found' });
+  const riskAssessment = evaluateRouteRisk(route.geometry, mode, route.destination);
+  res.json({ routeId: route.id, riskAssessment });
+});
+
+api.post('/routes/:id/recalculate', async (req, res) => {
+  const id = getParam(req.params.id);
+  const mode = parseMode(req.body?.mode || req.query.mode);
+  const existing =
+    store.state.routeRecords.find((r) => r.id === id) ||
+    store.state.dispatches.find((d) => d.route?.id === id)?.route;
+  if (!existing) return res.status(404).json({ error: 'Route record not found' });
+  try {
+    const route = await optimizeRouteWithAlternatives({
+      origin: existing.origin,
+      destination: existing.destination,
+      waypoints: existing.waypoints.map((w) => ({ lat: w.lat, lng: w.lng, label: w.label })),
+      vehicleType: existing.vehicleType,
+      mode,
+      bypassCache: true,
+    });
+    res.json({ route, previousRouteId: existing.id });
+  } catch (err) {
+    return handleLogisticsError(res, err);
+  }
+});
+
+// --- Fleet & Vehicles ---
+api.get('/fleet/overview', (req, res) => {
+  const mode = parseMode(req.query.mode);
+  const overview = computeLogisticsOverview(mode);
+  res.json({
+    mode,
+    fleet: overview.fleetMetrics,
+    fleetOverloaded: overview.coordination.fleetOverloaded,
+    timestamp: overview.timestamp,
+  });
+});
+
+api.get('/vehicles', (req: AuthedRequest, res) => {
+  const mode = parseMode(req.query.mode);
+  const role = req.actor?.role || 'analyst';
+  const status = req.query.status ? String(req.query.status) : null;
+  const vehicleType = req.query.vehicleType ? String(req.query.vehicleType) : null;
+  const warehouseId = req.query.warehouseId ? String(req.query.warehouseId) : null;
+  const search = req.query.search ? String(req.query.search).toLowerCase() : null;
+
+  const vehicles = store.state.vehicles
+    .filter((v) => {
+      if (v.mode !== mode) return false;
+      if (status && v.status !== status) return false;
+      if (vehicleType && v.vehicleType !== vehicleType) return false;
+      if (warehouseId && v.warehouseId !== warehouseId) return false;
+      if (search && !`${v.callsign} ${v.name || ''} ${v.registrationNumber || ''} ${v.driverTeam}`.toLowerCase().includes(search)) {
+        return false;
+      }
+      return true;
+    })
+    .map((v) => sanitizeVehicleForRole(v, role));
+
+  res.json({ vehicles });
+});
+
+api.post('/vehicles', requirePermission('fleet:manage'), (req: AuthedRequest, res) => {
+  const schema = z.object({
+    registrationNumber: z.string().max(60).optional(),
+    callsign: z.string().min(2).max(120),
+    name: z.string().max(120).optional(),
+    vehicleType: VehicleTypeEnum,
+    warehouseId: z.string().min(1),
+    capacityKg: z.number().positive(),
+    capacityUnits: z.number().int().positive(),
+    capacityUnit: z.string().max(40).optional(),
+    driverId: z.string().nullable().optional(),
+    driverTeam: z.string().min(2).default('Unassigned Crew'),
+    driverContact: z.string().max(60).optional(),
+    fuelPct: z.number().min(0).max(100).nullable().optional(),
+    maintenanceStatus: z.enum(['operational', 'due_soon', 'in_maintenance', 'out_of_service']).optional(),
+    equipment: z.array(z.string()).optional(),
+    lastServiceDate: z.string().nullable().optional(),
+    mode: z.enum(['operational', 'demo']).default('demo'),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: 'Invalid vehicle payload', details: parsed.error.flatten() });
+
+  try {
+    const vehicle = createVehicleRecord({
+      ...parsed.data,
+      actor: { name: req.actor!.name, role: req.actor!.role, orgId: req.actor!.orgId },
+    });
+    res.status(201).json({ vehicle });
+  } catch (err) {
+    return handleLogisticsError(res, err);
+  }
+});
+
+api.get('/vehicles/:id', (req: AuthedRequest, res) => {
+  const id = getParam(req.params.id);
+  const vehicle = store.state.vehicles.find((v) => v.id === id);
+  if (!vehicle) return res.status(404).json({ error: 'Vehicle not found' });
+  res.json({ vehicle: sanitizeVehicleForRole(vehicle, req.actor?.role || 'analyst') });
+});
+
+api.patch('/vehicles/:id', requirePermission('fleet:manage'), (req: AuthedRequest, res) => {
+  const id = getParam(req.params.id);
+  const schema = z.object({
+    registrationNumber: z.string().max(60).optional(),
+    callsign: z.string().min(2).max(120).optional(),
+    name: z.string().max(120).optional(),
+    vehicleType: VehicleTypeEnum.optional(),
+    warehouseId: z.string().min(1).optional(),
+    capacityKg: z.number().positive().optional(),
+    capacityUnits: z.number().int().positive().optional(),
+    capacityUnit: z.string().max(40).optional(),
+    driverTeam: z.string().min(2).optional(),
+    driverContact: z.string().max(60).optional(),
+    fuelPct: z.number().min(0).max(100).nullable().optional(),
+    maintenanceStatus: z.enum(['operational', 'due_soon', 'in_maintenance', 'out_of_service']).optional(),
+    equipment: z.array(z.string()).optional(),
+    lastServiceDate: z.string().nullable().optional(),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: 'Invalid vehicle update payload', details: parsed.error.flatten() });
+
+  try {
+    const vehicle = updateVehicleRecord(id, parsed.data, {
+      name: req.actor!.name,
+      role: req.actor!.role,
+      orgId: req.actor!.orgId,
+    });
+    res.json({ vehicle });
+  } catch (err) {
+    return handleLogisticsError(res, err);
+  }
+});
+
+api.get('/vehicles/:id/history', (req, res) => {
+  const id = getParam(req.params.id);
+  const vehicle = store.state.vehicles.find((v) => v.id === id);
+  if (!vehicle) return res.status(404).json({ error: 'Vehicle not found' });
+  const dispatches = store.state.dispatches
+    .filter((d) => d.vehicleId === id)
+    .map((d) => ({
+      dispatchId: d.id,
+      status: d.status,
+      destinationName: d.destinationName,
+      createdAt: d.createdAt,
+      deliveredAt: d.deliveredAt || null,
+    }));
+  res.json({ vehicleId: id, history: vehicle.history || [], dispatches });
+});
+
+api.post('/vehicles/:id/assign-driver', requirePermission('fleet:manage'), (req: AuthedRequest, res) => {
+  const id = getParam(req.params.id);
+  const driverId = String(req.body?.driverId || '');
+  if (!driverId) return res.status(400).json({ error: 'driverId is required.' });
+  try {
+    const result = assignDriverToVehicle(id, driverId, {
+      name: req.actor!.name,
+      role: req.actor!.role,
+      orgId: req.actor!.orgId,
+    });
+    res.json({
+      vehicle: sanitizeVehicleForRole(result.vehicle, req.actor!.role),
+      driver: sanitizeDriverForRole(result.driver, req.actor!.role),
+    });
+  } catch (err) {
+    return handleLogisticsError(res, err);
+  }
+});
+
+api.post('/vehicles/:id/status', requirePermission('fleet:manage'), (req: AuthedRequest, res) => {
+  const id = getParam(req.params.id);
+  const parsed = z
+    .object({ status: VehicleStatusEnum, note: z.string().max(300).optional() })
+    .safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: 'Invalid vehicle status payload' });
+  try {
+    const vehicle = updateVehicleStatus(id, parsed.data.status, parsed.data.note, {
+      name: req.actor!.name,
+      role: req.actor!.role,
+      orgId: req.actor!.orgId,
+    });
+    res.json({ vehicle });
+  } catch (err) {
+    return handleLogisticsError(res, err);
+  }
+});
+
+// --- Drivers & Responders ---
+api.get('/drivers', (req: AuthedRequest, res) => {
+  const mode = parseMode(req.query.mode);
+  const role = req.actor?.role || 'analyst';
+  const status = req.query.status ? String(req.query.status) : null;
+  const drivers = store.state.drivers
+    .filter((d) => d.mode === mode && (!status || d.status === status))
+    .map((d) => sanitizeDriverForRole(d, role));
+  res.json({ drivers });
+});
+
+api.post('/drivers', requirePermission('driver:manage'), (req: AuthedRequest, res) => {
+  const schema = z.object({
+    name: z.string().min(2).max(120),
+    contact: z.string().min(4).max(60),
+    orgId: z.string().optional(),
+    status: DriverStatusEnum.optional(),
+    certifications: z.array(z.string()).optional(),
+    mode: z.enum(['operational', 'demo']).default('demo'),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: 'Invalid driver payload', details: parsed.error.flatten() });
+  try {
+    const driver = createDriverRecord({
+      ...parsed.data,
+      actor: { name: req.actor!.name, role: req.actor!.role, orgId: req.actor!.orgId },
+    });
+    res.status(201).json({ driver: sanitizeDriverForRole(driver, req.actor!.role) });
+  } catch (err) {
+    return handleLogisticsError(res, err);
+  }
+});
+
+api.get('/drivers/:id', (req: AuthedRequest, res) => {
+  const id = getParam(req.params.id);
+  const driver = store.state.drivers.find((d) => d.id === id);
+  if (!driver) return res.status(404).json({ error: 'Driver not found' });
+  res.json({ driver: sanitizeDriverForRole(driver, req.actor?.role || 'analyst') });
+});
+
+api.patch('/drivers/:id', requirePermission('driver:manage'), (req: AuthedRequest, res) => {
+  const id = getParam(req.params.id);
+  const schema = z.object({
+    name: z.string().min(2).max(120).optional(),
+    contact: z.string().min(4).max(60).optional(),
+    status: DriverStatusEnum.optional(),
+    certifications: z.array(z.string()).optional(),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: 'Invalid driver update payload' });
+  try {
+    const driver = updateDriverRecord(id, parsed.data, {
+      name: req.actor!.name,
+      role: req.actor!.role,
+      orgId: req.actor!.orgId,
+    });
+    res.json({ driver: sanitizeDriverForRole(driver, req.actor!.role) });
+  } catch (err) {
+    return handleLogisticsError(res, err);
+  }
+});
+
+api.post('/drivers/:id/availability', requirePermission('driver:manage'), (req: AuthedRequest, res) => {
+  const id = getParam(req.params.id);
+  const parsed = z.object({ status: DriverStatusEnum }).safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: 'Invalid driver status' });
+  try {
+    const driver = updateDriverRecord(
+      id,
+      { status: parsed.data.status },
+      { name: req.actor!.name, role: req.actor!.role, orgId: req.actor!.orgId }
+    );
+    res.json({ driver: sanitizeDriverForRole(driver, req.actor!.role) });
+  } catch (err) {
+    return handleLogisticsError(res, err);
+  }
+});
+
+// --- Dispatches (Planning, Strict Human Approval Gate & State Machine) ---
 api.get('/dispatches', (req, res) => {
   const mode = parseMode(req.query.mode);
-  res.json({ dispatches: store.state.dispatches.filter((d) => d.mode === mode) });
+  const status = req.query.status ? String(req.query.status) : null;
+  const incidentId = req.query.incidentId ? String(req.query.incidentId) : null;
+  const warehouseId = req.query.warehouseId ? String(req.query.warehouseId) : null;
+  const vehicleId = req.query.vehicleId ? String(req.query.vehicleId) : null;
+  const priority = req.query.priority ? String(req.query.priority) : null;
+  const routeRisk = req.query.routeRisk ? String(req.query.routeRisk) : null;
+  const page = Math.max(1, Number(req.query.page || 1));
+  const limit = Math.min(200, Math.max(1, Number(req.query.limit || 100)));
+
+  const filtered = store.state.dispatches.filter((d) => {
+    if (d.mode !== mode) return false;
+    if (status && d.status !== status) return false;
+    if (incidentId && d.incidentId !== incidentId) return false;
+    if (warehouseId && d.warehouseId !== warehouseId) return false;
+    if (vehicleId && d.vehicleId !== vehicleId) return false;
+    if (priority && d.priorityLevel !== priority) return false;
+    if (routeRisk && (d.routeRisk?.riskBand || 'UNKNOWN') !== routeRisk) return false;
+    return true;
+  });
+
+  const start = (page - 1) * limit;
+  const dispatches = filtered.slice(start, start + limit);
+  res.json({ dispatches, total: filtered.length, page, limit });
+});
+
+api.post('/dispatches/plan', requirePermission('dispatch:create'), async (req: AuthedRequest, res) => {
+  const schema = z.object({
+    requestId: z.string().min(1),
+    allocationId: z.string().optional(),
+    warehouseId: z.string().optional(),
+    vehicleId: z.string().optional(),
+    driverId: z.string().optional(),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: 'requestId is required to plan dispatch.' });
+  try {
+    const plan = await planDispatch({
+      ...parsed.data,
+      actor: { name: req.actor!.name, role: req.actor!.role, orgId: req.actor!.orgId },
+    });
+    res.json({ plan });
+  } catch (err) {
+    return handleLogisticsError(res, err);
+  }
 });
 
 api.post('/dispatches', requirePermission('dispatch:create'), async (req: AuthedRequest, res) => {
   const schema = z.object({
     allocationId: z.string().min(1),
     vehicleId: z.string().min(1),
+    driverId: z.string().nullable().optional(),
+    warehouseId: z.string().optional(),
+    deliveryDeadline: z.string().nullable().optional(),
     note: z.string().optional(),
+    requireApproval: z.boolean().optional(),
+    initialState: z.enum(['PENDING_APPROVAL', 'DRAFT']).optional(),
   });
   const parsed = schema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: 'allocationId and vehicleId are required.' });
 
   const alloc = store.state.allocations.find((a) => a.id === parsed.data.allocationId);
   if (!alloc) return res.status(404).json({ error: 'Allocation not found' });
+
+  // Phase 5 Strict Human Approval Gate mode (used when requireApproval is true, initialState is specified, or allocation not yet reserved)
+  if (parsed.data.requireApproval === true || parsed.data.initialState || alloc.status === 'proposed') {
+    try {
+      const dispatch = await createPendingDispatch({
+        allocationId: parsed.data.allocationId,
+        vehicleId: parsed.data.vehicleId,
+        driverId: parsed.data.driverId,
+        warehouseId: parsed.data.warehouseId,
+        deliveryDeadline: parsed.data.deliveryDeadline,
+        note: parsed.data.note,
+        initialState: parsed.data.initialState || 'PENDING_APPROVAL',
+        actor: { name: req.actor!.name, role: req.actor!.role, orgId: req.actor!.orgId },
+      });
+      return res.status(201).json({ dispatch });
+    } catch (err) {
+      return handleLogisticsError(res, err);
+    }
+  }
+
+  // Phase 1-4 Backwards-Compatible flow (when allocation is already human-approved & atomically reserved)
   if (alloc.status !== 'reserved' && alloc.status !== 'approved') {
     return res.status(400).json({ error: 'Allocation must be reserved or approved before creating dispatch.' });
   }
 
   const vehicle = store.state.vehicles.find((v) => v.id === parsed.data.vehicleId);
   if (!vehicle) return res.status(404).json({ error: 'Vehicle not found' });
-  if (vehicle.status !== 'available') {
+  if (vehicle.status !== 'available' || vehicle.maintenanceStatus === 'in_maintenance' || vehicle.maintenanceStatus === 'out_of_service') {
     return res.status(409).json({ error: `Vehicle ${vehicle.callsign} is currently '${vehicle.status}'.` });
   }
 
   const reliefReq = store.state.reliefRequests.find((r) => r.id === alloc.requestId);
   if (!reliefReq) return res.status(404).json({ error: 'Linked relief request not found' });
 
-  const whId = alloc.items[0]?.warehouseId || vehicle.warehouseId;
+  const whId = parsed.data.warehouseId || alloc.items[0]?.warehouseId || vehicle.warehouseId;
   const wh = store.state.warehouses.find((w) => w.id === whId);
   const origin = { lat: wh?.lat ?? reliefReq.lat, lng: wh?.lng ?? reliefReq.lng, label: wh?.name || 'Origin Depot' };
-  const route = await optimizeRoute({
+  const route = await optimizeRouteWithAlternatives({
     origin,
     destination: { lat: reliefReq.lat, lng: reliefReq.lng, label: reliefReq.locationName },
+    vehicleType: vehicle.vehicleType,
+    mode: alloc.mode,
   });
 
   const actor = req.actor!;
   const now = new Date().toISOString();
+  const priority = computeAllocationPriority(reliefReq.id);
   const dispatch: Dispatch = {
     id: uuidv4(),
     allocationId: alloc.id,
@@ -3513,14 +4120,44 @@ api.post('/dispatches', requirePermission('dispatch:create'), async (req: Authed
     warehouseName: wh?.name || 'Origin Depot',
     vehicleId: vehicle.id,
     vehicleCallsign: vehicle.callsign,
+    driverId: parsed.data.driverId || vehicle.driverId || null,
+    driverName: vehicle.driverTeam,
+    priorityLevel: priority.band,
     destinationName: reliefReq.locationName,
     destinationLat: reliefReq.lat,
     destinationLng: reliefReq.lng,
+    items: alloc.items.map((it) => ({
+      stockId: it.stockId,
+      sku: it.sku,
+      itemName: it.itemName,
+      category: it.category,
+      quantity: it.quantity,
+      deliveredQty: 0,
+      damagedQty: 0,
+      unit: it.unit,
+      warehouseId: it.warehouseId,
+      warehouseName: it.warehouseName,
+    })),
+    reservationIds: [...(alloc.reservationIds || [])],
     status: 'vehicle_assigned',
+    approvalStatus: 'approved',
+    approvedBy: alloc.approvedBy || actor.name,
+    approvedAt: alloc.approvedAt || now,
+    deliveryDeadline: parsed.data.deliveryDeadline ?? reliefReq.deliveryDeadline ?? null,
+    initialEtaMin: route.durationMin,
+    currentEtaMin: route.durationMin,
+    etaStatus: route.durationMin !== null ? 'ON_TIME' : 'UNKNOWN',
+    etaHistory: [
+      { timestamp: now, etaMin: route.durationMin, etaStatus: route.durationMin !== null ? 'ON_TIME' : 'UNKNOWN', reason: 'Dispatch created' },
+    ],
     route,
-    currentLat: origin.lat,
-    currentLng: origin.lng,
-    gpsLabel: alloc.mode === 'demo' ? 'SIMULATED DEMO TRACKING' : 'LAST KNOWN ORIGIN (LIVE GPS NOT CONNECTED)',
+    routeRisk: route.riskAssessment || null,
+    currentLat: alloc.mode === 'demo' ? origin.lat : null,
+    currentLng: alloc.mode === 'demo' ? origin.lng : null,
+    lastLocationAt: alloc.mode === 'demo' ? now : null,
+    trackingStatus: alloc.mode === 'demo' ? 'SIMULATED_DEMO' : 'UNAVAILABLE',
+    gpsLabel: alloc.mode === 'demo' ? 'SIMULATED DEMO TRACKING' : 'LIVE GPS UNAVAILABLE (LAST KNOWN ORIGIN)',
+    locationHistory: [],
     events: [
       {
         id: uuidv4(),
@@ -3576,6 +4213,206 @@ api.post('/dispatches', requirePermission('dispatch:create'), async (req: Authed
   res.status(201).json({ dispatch });
 });
 
+api.get('/dispatches/:id', (req, res) => {
+  const id = getParam(req.params.id);
+  const dispatch = store.state.dispatches.find((d) => d.id === id);
+  if (!dispatch) return res.status(404).json({ error: 'Dispatch not found' });
+  const delivery = dispatch.deliveryConfirmationId
+    ? store.state.deliveryConfirmations.find((c) => c.id === dispatch.deliveryConfirmationId) || null
+    : null;
+  res.json({ dispatch, delivery });
+});
+
+api.patch('/dispatches/:id', requirePermission('dispatch:create'), (req: AuthedRequest, res) => {
+  const id = getParam(req.params.id);
+  const dispatch = store.state.dispatches.find((d) => d.id === id);
+  if (!dispatch) return res.status(404).json({ error: 'Dispatch not found' });
+  if (!['DRAFT', 'PENDING_APPROVAL'].includes(dispatch.status)) {
+    return res.status(400).json({ error: `Dispatch cannot be edited once in '${dispatch.status}' state.` });
+  }
+  const schema = z.object({
+    vehicleId: z.string().optional(),
+    driverId: z.string().nullable().optional(),
+    deliveryDeadline: z.string().nullable().optional(),
+    note: z.string().max(300).optional(),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: 'Invalid dispatch update payload' });
+
+  const now = new Date().toISOString();
+  if (parsed.data.vehicleId) {
+    const veh = store.state.vehicles.find((v) => v.id === parsed.data.vehicleId && v.mode === dispatch.mode);
+    if (!veh) return res.status(404).json({ error: 'Vehicle not found' });
+    if (veh.status !== 'available') return res.status(409).json({ error: `Vehicle ${veh.callsign} is not available.` });
+    dispatch.vehicleId = veh.id;
+    dispatch.vehicleCallsign = veh.callsign;
+  }
+  if (parsed.data.driverId !== undefined) {
+    if (parsed.data.driverId) {
+      const drv = store.state.drivers.find((d) => d.id === parsed.data.driverId && d.mode === dispatch.mode);
+      if (!drv) return res.status(404).json({ error: 'Driver not found' });
+      dispatch.driverId = drv.id;
+      dispatch.driverName = drv.name;
+    } else {
+      dispatch.driverId = null;
+    }
+  }
+  if (parsed.data.deliveryDeadline !== undefined) {
+    dispatch.deliveryDeadline = parsed.data.deliveryDeadline;
+  }
+  dispatch.updatedAt = now;
+  dispatch.events.push({
+    id: uuidv4(),
+    status: dispatch.status,
+    note: parsed.data.note || 'Dispatch proposal updated prior to approval',
+    actor: req.actor!.name,
+    timestamp: now,
+  });
+  store.save();
+  res.json({ dispatch });
+});
+
+api.post('/dispatches/:id/approve', requirePermission('dispatch:approve'), (req: AuthedRequest, res) => {
+  const id = getParam(req.params.id);
+  try {
+    const result = approveDispatchWorkflow({
+      dispatchId: id,
+      note: req.body?.note ? String(req.body.note) : undefined,
+      overrideBlockedRoute: Boolean(req.body?.overrideBlockedRoute),
+      actor: { name: req.actor!.name, role: req.actor!.role, orgId: req.actor!.orgId },
+    });
+    res.json(result);
+  } catch (err) {
+    return handleLogisticsError(res, err);
+  }
+});
+
+api.post('/dispatches/:id/reject', requirePermission('dispatch:approve'), (req: AuthedRequest, res) => {
+  const id = getParam(req.params.id);
+  try {
+    const dispatch = rejectDispatchWorkflow({
+      dispatchId: id,
+      reason: String(req.body?.reason || 'Rejected by command'),
+      actor: { name: req.actor!.name, role: req.actor!.role, orgId: req.actor!.orgId },
+    });
+    res.json({ dispatch });
+  } catch (err) {
+    return handleLogisticsError(res, err);
+  }
+});
+
+api.post('/dispatches/:id/load', requirePermission('dispatch:load'), (req: AuthedRequest, res) => {
+  const id = getParam(req.params.id);
+  try {
+    const dispatch = transitionDispatchStage({
+      dispatchId: id,
+      action: 'load',
+      note: req.body?.note ? String(req.body.note) : undefined,
+      actor: { name: req.actor!.name, role: req.actor!.role, orgId: req.actor!.orgId },
+    });
+    res.json({ dispatch });
+  } catch (err) {
+    return handleLogisticsError(res, err);
+  }
+});
+
+api.post('/dispatches/:id/depart', requirePermission('dispatch:update'), (req: AuthedRequest, res) => {
+  const id = getParam(req.params.id);
+  try {
+    const dispatch = transitionDispatchStage({
+      dispatchId: id,
+      action: 'depart',
+      note: req.body?.note ? String(req.body.note) : undefined,
+      actor: { name: req.actor!.name, role: req.actor!.role, orgId: req.actor!.orgId },
+    });
+    res.json({ dispatch });
+  } catch (err) {
+    return handleLogisticsError(res, err);
+  }
+});
+
+api.post('/dispatches/:id/arrive', requirePermission('dispatch:update'), (req: AuthedRequest, res) => {
+  const id = getParam(req.params.id);
+  try {
+    const dispatch = transitionDispatchStage({
+      dispatchId: id,
+      action: 'arrive',
+      note: req.body?.note ? String(req.body.note) : undefined,
+      actor: { name: req.actor!.name, role: req.actor!.role, orgId: req.actor!.orgId },
+    });
+    res.json({ dispatch });
+  } catch (err) {
+    return handleLogisticsError(res, err);
+  }
+});
+
+api.post('/dispatches/:id/deliver', requirePermission('delivery:confirm'), (req: AuthedRequest, res) => {
+  const id = getParam(req.params.id);
+  const schema = z.object({
+    recipientName: z.string().min(2).max(120).default('Site Relief Coordinator'),
+    recipientOrg: z.string().max(120).optional(),
+    recipientRole: z.string().max(80).optional(),
+    notes: z.string().max(600).optional(),
+    proofRef: z.string().max(300).nullable().optional(),
+    items: z
+      .array(
+        z.object({
+          stockId: z.string().min(1),
+          deliveredQty: z.number().int().min(0),
+          damagedQty: z.number().int().min(0).optional(),
+        })
+      )
+      .optional(),
+    allowOverDeliveryCorrection: z.boolean().optional(),
+  });
+  const parsed = schema.safeParse(req.body || {});
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Invalid delivery confirmation payload', details: parsed.error.flatten() });
+  }
+  try {
+    const result = confirmDeliveryWorkflow({
+      dispatchId: id,
+      ...parsed.data,
+      actor: { name: req.actor!.name, role: req.actor!.role, orgId: req.actor!.orgId },
+    });
+    res.json(result);
+  } catch (err) {
+    return handleLogisticsError(res, err);
+  }
+});
+
+api.post('/dispatches/:id/cancel', requirePermission('dispatch:cancel'), (req: AuthedRequest, res) => {
+  const id = getParam(req.params.id);
+  try {
+    const dispatch = cancelDispatchWorkflow({
+      dispatchId: id,
+      reason: String(req.body?.reason || 'Cancelled by operations command'),
+      actor: { name: req.actor!.name, role: req.actor!.role, orgId: req.actor!.orgId },
+    });
+    res.json({ dispatch });
+  } catch (err) {
+    return handleLogisticsError(res, err);
+  }
+});
+
+api.get('/dispatches/:id/events', (req, res) => {
+  const id = getParam(req.params.id);
+  const dispatch = store.state.dispatches.find((d) => d.id === id);
+  if (!dispatch) return res.status(404).json({ error: 'Dispatch not found' });
+  res.json({ dispatchId: id, events: dispatch.events });
+});
+
+api.get('/dispatches/:id/tracking', (req, res) => {
+  const id = getParam(req.params.id);
+  try {
+    const tracking = getDispatchTrackingSnapshot(id);
+    res.json({ tracking });
+  } catch (err) {
+    return handleLogisticsError(res, err);
+  }
+});
+
+// Backwards-compatible status endpoint (used by Phase 1-3 E2E tests)
 api.post('/dispatches/:id/status', requirePermission('dispatch:update'), (req: AuthedRequest, res) => {
   const id = getParam(req.params.id);
   const dispatch = store.state.dispatches.find((d) => d.id === id);
@@ -3592,8 +4429,16 @@ api.post('/dispatches/:id/status', requirePermission('dispatch:update'), (req: A
     'delivered',
     'delivery_failed',
     'cancelled',
+    'DELAYED',
+    'RETURNING',
   ];
   if (!valid.includes(status)) return res.status(400).json({ error: 'Invalid dispatch status' });
+  if (dispatch.status === 'PENDING_APPROVAL' || dispatch.status === 'DRAFT') {
+    return res.status(400).json({ error: 'Cannot advance an unapproved dispatch — commander approval is required first.' });
+  }
+  if (dispatch.status === 'CANCELLED' || dispatch.status === 'cancelled' || dispatch.status === 'REJECTED') {
+    return res.status(400).json({ error: `Cannot update a '${dispatch.status}' dispatch.` });
+  }
 
   const actor = req.actor!;
   const now = new Date().toISOString();
@@ -3612,6 +4457,7 @@ api.post('/dispatches/:id/status', requirePermission('dispatch:update'), (req: A
     if (status === 'loading') vehicle.status = 'loading';
     else if (status === 'departed') vehicle.status = 'dispatched';
     else if (status === 'in_transit') vehicle.status = 'in_transit';
+    else if (status === 'DELAYED') vehicle.status = 'delayed';
     else if (status === 'delivered' || status === 'cancelled') {
       vehicle.status = 'available';
       vehicle.assignedDispatchId = null;
@@ -3619,10 +4465,10 @@ api.post('/dispatches/:id/status', requirePermission('dispatch:update'), (req: A
     vehicle.updatedAt = now;
   }
 
-  // Reconcile reserved stock & relief request fulfillment upon delivery!
   if (status === 'delivered') {
     dispatch.currentLat = dispatch.destinationLat;
     dispatch.currentLng = dispatch.destinationLng;
+    dispatch.deliveredAt = now;
     const alloc = store.state.allocations.find((a) => a.id === dispatch.allocationId);
     const reliefReq = store.state.reliefRequests.find((r) => r.id === dispatch.requestId);
     if (alloc) {
@@ -3663,6 +4509,7 @@ api.post('/dispatches/:id/status', requirePermission('dispatch:update'), (req: A
     }
     if (reliefReq) {
       reliefReq.status = 'delivered';
+      reliefReq.fulfillmentStatus = 'fulfilled';
       reliefReq.updatedAt = now;
     }
   }
@@ -3694,40 +4541,192 @@ api.post('/dispatches/:id/status', requirePermission('dispatch:update'), (req: A
 
 api.post('/dispatches/:id/location', requirePermission('dispatch:update'), (req: AuthedRequest, res) => {
   const id = getParam(req.params.id);
-  const dispatch = store.state.dispatches.find((d) => d.id === id);
-  if (!dispatch) return res.status(404).json({ error: 'Dispatch not found' });
-
   const lat = Number(req.body?.lat);
   const lng = Number(req.body?.lng);
-  if (!validateCoordinates(lat, lng)) return res.status(400).json({ error: 'Invalid coordinates' });
-
-  const source = req.body?.gpsSource === 'authorized_device' ? 'authorized_device' : 'simulated_demo';
-  const now = new Date().toISOString();
-  dispatch.currentLat = lat;
-  dispatch.currentLng = lng;
-  dispatch.gpsLabel = source === 'authorized_device' ? 'AUTHORIZED DEVICE GPS' : 'SIMULATED DEMO TRACKING';
-  dispatch.updatedAt = now;
-
-  const vehicle = store.state.vehicles.find((v) => v.id === dispatch.vehicleId);
-  if (vehicle) {
-    vehicle.lat = lat;
-    vehicle.lng = lng;
-    vehicle.lastLocationAt = now;
-    vehicle.gpsSource = source;
-    vehicle.updatedAt = now;
+  const speedKmh = req.body?.speedKmh !== undefined ? Number(req.body.speedKmh) : null;
+  const gpsSource = req.body?.gpsSource === 'authorized_device' ? 'authorized_device' : 'simulated_demo';
+  try {
+    const dispatch = recordDispatchGpsUpdate({
+      dispatchId: id,
+      lat,
+      lng,
+      speedKmh: Number.isFinite(speedKmh) ? speedKmh : null,
+      gpsSource,
+      actor: { name: req.actor!.name, role: req.actor!.role, orgId: req.actor!.orgId },
+    });
+    res.json({ dispatch });
+  } catch (err) {
+    return handleLogisticsError(res, err);
   }
-  store.save();
+});
 
-  eventBus.publish({
-    event_type: 'vehicle.location_updated',
-    organization_id: req.actor!.orgId,
-    entity_id: dispatch.id,
-    source: 'dispatch-telemetry',
-    mode: dispatch.mode,
-    payload: { dispatchId: dispatch.id, vehicleId: dispatch.vehicleId, lat, lng, gpsLabel: dispatch.gpsLabel },
+// --- Delivery Confirmations ---
+api.post('/deliveries/confirm', requirePermission('delivery:confirm'), (req: AuthedRequest, res) => {
+  const schema = z.object({
+    dispatchId: z.string().min(1),
+    recipientName: z.string().min(2).max(120),
+    recipientOrg: z.string().max(120).optional(),
+    recipientRole: z.string().max(80).optional(),
+    notes: z.string().max(600).optional(),
+    proofRef: z.string().max(300).nullable().optional(),
+    items: z
+      .array(
+        z.object({
+          stockId: z.string().min(1),
+          deliveredQty: z.number().int().min(0),
+          damagedQty: z.number().int().min(0).optional(),
+        })
+      )
+      .optional(),
+    allowOverDeliveryCorrection: z.boolean().optional(),
   });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Invalid delivery confirmation payload', details: parsed.error.flatten() });
+  }
+  try {
+    const result = confirmDeliveryWorkflow({
+      ...parsed.data,
+      actor: { name: req.actor!.name, role: req.actor!.role, orgId: req.actor!.orgId },
+    });
+    res.status(201).json(result);
+  } catch (err) {
+    return handleLogisticsError(res, err);
+  }
+});
 
-  res.json({ dispatch });
+api.get('/deliveries', (req, res) => {
+  const mode = parseMode(req.query.mode);
+  const dispatchId = req.query.dispatchId ? String(req.query.dispatchId) : null;
+  const deliveries = store.state.deliveryConfirmations.filter(
+    (c) => c.mode === mode && (!dispatchId || c.dispatchId === dispatchId)
+  );
+  res.json({ deliveries });
+});
+
+api.get('/deliveries/:id', (req, res) => {
+  const id = getParam(req.params.id);
+  const delivery = store.state.deliveryConfirmations.find((c) => c.id === id);
+  if (!delivery) return res.status(404).json({ error: 'Delivery confirmation not found' });
+  res.json({ delivery });
+});
+
+api.post('/deliveries/:id/verify', requirePermission('delivery:verify'), (req: AuthedRequest, res) => {
+  const id = getParam(req.params.id);
+  try {
+    const delivery = verifyDeliveryConfirmation(
+      id,
+      req.body?.notes ? String(req.body.notes) : undefined,
+      { name: req.actor!.name, role: req.actor!.role, orgId: req.actor!.orgId }
+    );
+    res.json({ delivery });
+  } catch (err) {
+    return handleLogisticsError(res, err);
+  }
+});
+
+// --- Multi-Incident Coordination, Logistics Analytics & AI Logistics Assistant ---
+api.get('/logistics/overview', (req, res) => {
+  const mode = parseMode(req.query.mode);
+  res.json(computeLogisticsOverview(mode));
+});
+
+api.get('/logistics/analytics/allocations', (req, res) => {
+  const mode = parseMode(req.query.mode);
+  const overview = computeLogisticsOverview(mode);
+  const allocations = store.state.allocations.filter((a) => a.mode === mode);
+  const byStatus: Record<string, number> = {};
+  for (const a of allocations) {
+    byStatus[a.status] = (byStatus[a.status] || 0) + 1;
+  }
+  res.json({
+    mode,
+    metrics: overview.allocationMetrics,
+    byStatus,
+    competingWarehouses: overview.coordination.competingWarehouses,
+    timestamp: overview.timestamp,
+  });
+});
+
+api.get('/logistics/analytics/fleet', (req, res) => {
+  const mode = parseMode(req.query.mode);
+  const overview = computeLogisticsOverview(mode);
+  const vehicles = store.state.vehicles.filter((v) => v.mode === mode);
+  const byType: Record<string, number> = {};
+  const byStatus: Record<string, number> = {};
+  for (const v of vehicles) {
+    byType[v.vehicleType] = (byType[v.vehicleType] || 0) + 1;
+    byStatus[v.status] = (byStatus[v.status] || 0) + 1;
+  }
+  res.json({
+    mode,
+    metrics: overview.fleetMetrics,
+    byType,
+    byStatus,
+    fleetOverloaded: overview.coordination.fleetOverloaded,
+    timestamp: overview.timestamp,
+  });
+});
+
+api.get('/logistics/analytics/dispatches', (req, res) => {
+  const mode = parseMode(req.query.mode);
+  const overview = computeLogisticsOverview(mode);
+  const dispatches = store.state.dispatches.filter((d) => d.mode === mode);
+  const byStatus: Record<string, number> = {};
+  for (const d of dispatches) {
+    byStatus[d.status] = (byStatus[d.status] || 0) + 1;
+  }
+  res.json({
+    mode,
+    metrics: overview.dispatchMetrics,
+    byStatus,
+    delayedDispatchIds: overview.coordination.delayedDispatchIds,
+    unservedHighPriorityIncidents: overview.coordination.unservedHighPriorityIncidents,
+    timestamp: overview.timestamp,
+  });
+});
+
+api.get('/logistics/analytics/delivery-performance', (req, res) => {
+  const mode = parseMode(req.query.mode);
+  res.json(computeDeliveryPerformance(mode));
+});
+
+api.get('/logistics/ai/advisories', (req, res) => {
+  const mode = parseMode(req.query.mode);
+  res.json({ advisories: store.state.logisticsAdvisories.filter((a) => a.mode === mode) });
+});
+
+api.post('/logistics/ai/assist', requirePermission('ai:run'), async (req: AuthedRequest, res) => {
+  const schema = z.object({
+    mode: z.enum(['operational', 'demo']).default('demo'),
+    question: z.string().max(1200).optional(),
+    requestId: z.string().optional(),
+    allocationId: z.string().optional(),
+    dispatchId: z.string().optional(),
+    model: z.string().optional(),
+  });
+  const parsed = schema.safeParse(req.body || {});
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Invalid AI logistics assist payload' });
+  }
+  try {
+    const advisory = await generateLogisticsAdvisory(parsed.data);
+    store.addAudit({
+      actor: req.actor!.name,
+      role: req.actor!.role,
+      orgId: req.actor!.orgId,
+      action: 'ai.logistics_advisory',
+      entityType: 'logistics_ai',
+      entityId: advisory.id,
+      summary: `Generated advisory logistics briefing (${advisory.model_used})`,
+      mode: advisory.mode,
+    });
+    res.status(201).json({ advisory });
+  } catch (err) {
+    res.status(503).json({
+      error: err instanceof Error ? err.message : 'AI Logistics Assistant unavailable.',
+    });
+  }
 });
 
 // ============================================================================

@@ -8,7 +8,9 @@ import type {
   AppNotification,
   AuditLog,
   DataMode,
+  DeliveryConfirmation,
   Dispatch,
+  Driver,
   Incident,
   IncidentReportRecord,
   IncomingSupplyOrder,
@@ -16,11 +18,14 @@ import type {
   InventoryBatch,
   InventoryCatalogItem,
   InventoryStock,
+  LogisticsAIAdvisory,
   Organization,
   PredictionRecord,
   ReassessmentJobRecord,
   ReliefRequest,
   RiskAssessment,
+  RouteHazardReport,
+  RouteResult,
   StockMovement,
   StockReservation,
   StructuredAIAgentOutput,
@@ -48,6 +53,28 @@ export const DEFAULT_RISK_WEIGHTS: RiskWeightConfig = {
   infrastructure: 0.1,
 };
 
+export interface AllocationWeightConfig {
+  fulfillment: number;
+  distance: number;
+  travelTime: number;
+  warehouseStatus: number;
+  accessibility: number;
+  shortageProtection: number;
+  vehicleReadiness: number;
+  freshness: number;
+}
+
+export const DEFAULT_ALLOCATION_WEIGHTS: AllocationWeightConfig = {
+  fulfillment: 0.24,
+  distance: 0.14,
+  travelTime: 0.12,
+  warehouseStatus: 0.12,
+  accessibility: 0.1,
+  shortageProtection: 0.12,
+  vehicleReadiness: 0.1,
+  freshness: 0.06,
+};
+
 export interface StoreState {
   organizations: Organization[];
   incidents: Incident[];
@@ -68,7 +95,12 @@ export interface StoreState {
   incomingSupplies: IncomingSupplyOrder[];
   allocations: Allocation[];
   vehicles: Vehicle[];
+  drivers: Driver[];
+  routeRecords: RouteResult[];
+  routeHazards: RouteHazardReport[];
   dispatches: Dispatch[];
+  deliveryConfirmations: DeliveryConfirmation[];
+  logisticsAdvisories: LogisticsAIAdvisory[];
   notifications: AppNotification[];
   aiTasks: StructuredAIAgentOutput[];
   events: SystemEvent[];
@@ -77,6 +109,9 @@ export interface StoreState {
   settings: {
     priorityWeights: { S: number; N: number; V: number; U: number; A: number };
     riskWeights: RiskWeightConfig;
+    allocationWeights: AllocationWeightConfig;
+    fairnessAgingPointsPerHour: number;
+    fairnessMaxBoost: number;
     weatherFreshnessSeconds: number;
     inventoryFreshnessSeconds: number;
     alertCooldownMinutes: number;
@@ -212,8 +247,11 @@ export function buildDemoDataset(): Pick<
   | 'stockReservations'
   | 'incomingSupplies'
   | 'vehicles'
+  | 'drivers'
+  | 'routeHazards'
   | 'allocations'
   | 'dispatches'
+  | 'deliveryConfirmations'
   | 'riskAssessments'
   | 'alerts'
   | 'predictions'
@@ -992,59 +1030,177 @@ export function buildDemoDataset(): Pick<
     updatedAt: ago(15),
   };
 
+  const drivers: Driver[] = [
+    {
+      id: 'demo-drv-1',
+      name: 'R. Karthik (DEMO)',
+      contact: '+91-98401-10401',
+      contactMasked: '+91-98***-***01',
+      orgId: 'org-rapid-relief',
+      status: 'Available',
+      assignedVehicleId: 'demo-veh-1',
+      assignedDispatchId: null,
+      certifications: ['Heavy Commercial', 'Flood-Zone Convoy', 'Hazmat Basic'],
+      lastKnownLat: 13.0827,
+      lastKnownLng: 80.2707,
+      lastLocationAt: ago(8),
+      assignmentHistory: [],
+      mode: 'demo',
+      createdAt: ago(1440),
+      updatedAt: ago(8),
+    },
+    {
+      id: 'demo-drv-2',
+      name: 'S. Divya (DEMO)',
+      contact: '+91-98401-20802',
+      contactMasked: '+91-98***-***02',
+      orgId: 'org-med-aid',
+      status: 'Available',
+      assignedVehicleId: 'demo-veh-2',
+      assignedDispatchId: null,
+      certifications: ['Emergency Medical Transport', 'Cold-Chain Handling'],
+      lastKnownLat: 12.9675,
+      lastKnownLng: 79.9419,
+      lastLocationAt: ago(5),
+      assignmentHistory: [],
+      mode: 'demo',
+      createdAt: ago(1440),
+      updatedAt: ago(5),
+    },
+    {
+      id: 'demo-drv-3',
+      name: 'M. Vikram (DEMO)',
+      contact: '+91-98401-31203',
+      contactMasked: '+91-98***-***03',
+      orgId: 'org-civic-ngo',
+      status: 'Assigned',
+      assignedVehicleId: 'demo-veh-3',
+      assignedDispatchId: 'demo-dsp-1',
+      certifications: ['4x4 Off-Road Recovery', 'Swift Water Logistics'],
+      lastKnownLat: 12.66,
+      lastKnownLng: 80.08,
+      lastLocationAt: ago(3),
+      assignmentHistory: [
+        {
+          id: 'dah-1',
+          timestamp: ago(35),
+          action: 'Assigned to demo-dsp-1',
+          vehicleId: 'demo-veh-3',
+          dispatchId: 'demo-dsp-1',
+          actor: 'Command Operator',
+        },
+      ],
+      mode: 'demo',
+      createdAt: ago(1440),
+      updatedAt: ago(3),
+    },
+  ];
+
+  const routeHazards: RouteHazardReport[] = [
+    {
+      id: 'demo-haz-1',
+      type: 'flood',
+      severity: 'high',
+      lat: 12.989,
+      lng: 80.223,
+      radiusKm: 1.5,
+      description: 'DEMO HAZARD: Knee-deep standing water reported along Velachery Inner Ring culvert; low-clearance vehicles advised to detour.',
+      source: 'Field Responder Unit R-09 (DEMO)',
+      verified: true,
+      reportedBy: 'Capt. Meera Krishnan',
+      active: true,
+      mode: 'demo',
+      createdAt: ago(42),
+      updatedAt: ago(42),
+    },
+  ];
+
   const vehicles: Vehicle[] = [
     {
       id: 'demo-veh-1',
+      registrationNumber: 'TN-01-RF-1040',
       callsign: 'RF-TRK-104 (High-Clearance 6x6)',
+      name: 'High-Clearance Relief Truck 104 (DEMO)',
       vehicleType: 'heavy_truck',
       orgId: 'org-rapid-relief',
       warehouseId: wh1.id,
       capacityKg: 8000,
       capacityUnits: 2500,
+      capacityUnit: 'units',
       status: 'available',
+      driverId: 'demo-drv-1',
       driverTeam: 'Crew Alpha-4 (R. Karthik)',
+      driverContact: '+91-98401-10401',
+      fuelPct: 92,
+      maintenanceStatus: 'operational',
+      equipment: ['Hydraulic Liftgate', 'VHF Radio', 'Winch 12T'],
+      lastServiceDate: ago(10080),
       lat: 13.0827,
       lng: 80.2707,
       lastLocationAt: ago(8),
       gpsSource: 'simulated_demo',
       assignedDispatchId: null,
+      history: [],
       mode: 'demo',
+      createdAt: ago(4320),
       updatedAt: ago(8),
     },
     {
       id: 'demo-veh-2',
+      registrationNumber: 'TN-09-RF-2080',
       callsign: 'RF-MED-208 (Cold-Chain Van)',
+      name: 'Cold-Chain Medical Van 208 (DEMO)',
       vehicleType: 'ambulance',
       orgId: 'org-med-aid',
       warehouseId: wh2.id,
       capacityKg: 2500,
       capacityUnits: 1200,
+      capacityUnit: 'units',
       status: 'available',
+      driverId: 'demo-drv-2',
       driverTeam: 'Med Logistics 2 (S. Divya)',
+      driverContact: '+91-98401-20802',
+      fuelPct: 86,
+      maintenanceStatus: 'operational',
+      equipment: ['2-8C Vaccine Fridge', 'Trauma Stretcher', 'Satellite Beacon'],
+      lastServiceDate: ago(7200),
       lat: 12.9675,
       lng: 79.9419,
       lastLocationAt: ago(5),
       gpsSource: 'simulated_demo',
       assignedDispatchId: null,
+      history: [],
       mode: 'demo',
+      createdAt: ago(4320),
       updatedAt: ago(5),
     },
     {
       id: 'demo-veh-3',
+      registrationNumber: 'TN-11-RF-3120',
       callsign: 'RF-UTL-312 (4x4 Flood Support)',
+      name: '4x4 Utility Convoy 312 (DEMO)',
       vehicleType: '4x4_utility',
       orgId: 'org-civic-ngo',
       warehouseId: wh3.id,
       capacityKg: 1800,
       capacityUnits: 900,
+      capacityUnit: 'units',
       status: 'in_transit',
+      driverId: 'demo-drv-3',
       driverTeam: 'Field Convoy 7 (M. Vikram)',
+      driverContact: '+91-98401-31203',
+      fuelPct: 74,
+      maintenanceStatus: 'operational',
+      equipment: ['Snorkel Intake', 'Portable Floodlights', 'First-Aid Kit'],
+      lastServiceDate: ago(14400),
       lat: 12.835,
       lng: 80.125,
       lastLocationAt: ago(3),
       gpsSource: 'simulated_demo',
       assignedDispatchId: 'demo-dsp-1',
+      history: [],
       mode: 'demo',
+      createdAt: ago(4320),
       updatedAt: ago(3),
     },
   ];
@@ -1286,8 +1442,11 @@ export function buildDemoDataset(): Pick<
     stockReservations,
     incomingSupplies,
     vehicles,
+    drivers,
+    routeHazards,
     allocations: [],
     dispatches,
+    deliveryConfirmations: [],
     riskAssessments,
     alerts,
     predictions: [],
@@ -1317,7 +1476,12 @@ function createInitialState(): StoreState {
     incomingSupplies: [...demo.incomingSupplies],
     allocations: [...demo.allocations],
     vehicles: [...demo.vehicles],
+    drivers: [...demo.drivers],
+    routeRecords: [],
+    routeHazards: [...demo.routeHazards],
     dispatches: [...demo.dispatches],
+    deliveryConfirmations: [...demo.deliveryConfirmations],
+    logisticsAdvisories: [],
     notifications: [...demo.notifications],
     aiTasks: [],
     events: [],
@@ -1339,6 +1503,9 @@ function createInitialState(): StoreState {
     settings: {
       priorityWeights: { S: 0.3, N: 0.25, V: 0.2, U: 0.15, A: 0.1 },
       riskWeights: { ...DEFAULT_RISK_WEIGHTS },
+      allocationWeights: { ...DEFAULT_ALLOCATION_WEIGHTS },
+      fairnessAgingPointsPerHour: 1.5,
+      fairnessMaxBoost: 18,
       weatherFreshnessSeconds: 900,
       inventoryFreshnessSeconds: 1800,
       alertCooldownMinutes: 15,
@@ -1390,8 +1557,32 @@ class PersistentStore {
           if (!Array.isArray(parsed.incomingSupplies)) {
             parsed.incomingSupplies = demoDefaults.incomingSupplies;
           }
+          if (!Array.isArray(parsed.drivers)) {
+            parsed.drivers = demoDefaults.drivers;
+          }
+          if (!Array.isArray(parsed.routeRecords)) {
+            parsed.routeRecords = [];
+          }
+          if (!Array.isArray(parsed.routeHazards)) {
+            parsed.routeHazards = demoDefaults.routeHazards;
+          }
+          if (!Array.isArray(parsed.deliveryConfirmations)) {
+            parsed.deliveryConfirmations = [];
+          }
+          if (!Array.isArray(parsed.logisticsAdvisories)) {
+            parsed.logisticsAdvisories = [];
+          }
           if (!parsed.settings.riskWeights) {
             parsed.settings.riskWeights = { ...DEFAULT_RISK_WEIGHTS };
+          }
+          if (!parsed.settings.allocationWeights) {
+            parsed.settings.allocationWeights = { ...DEFAULT_ALLOCATION_WEIGHTS };
+          }
+          if (typeof parsed.settings.fairnessAgingPointsPerHour !== 'number') {
+            parsed.settings.fairnessAgingPointsPerHour = 1.5;
+          }
+          if (typeof parsed.settings.fairnessMaxBoost !== 'number') {
+            parsed.settings.fairnessMaxBoost = 18;
           }
           if (typeof parsed.settings.alertCooldownMinutes !== 'number') {
             parsed.settings.alertCooldownMinutes = 15;
@@ -1583,8 +1774,12 @@ class PersistentStore {
     this.state.stockReservations = [...keepOp(this.state.stockReservations), ...demo.stockReservations];
     this.state.incomingSupplies = [...keepOp(this.state.incomingSupplies), ...demo.incomingSupplies];
     this.state.vehicles = [...keepOp(this.state.vehicles), ...demo.vehicles];
+    this.state.drivers = [...keepOp(this.state.drivers), ...demo.drivers];
+    this.state.routeHazards = [...keepOp(this.state.routeHazards), ...demo.routeHazards];
     this.state.allocations = [...keepOp(this.state.allocations), ...demo.allocations];
     this.state.dispatches = [...keepOp(this.state.dispatches), ...demo.dispatches];
+    this.state.deliveryConfirmations = [...keepOp(this.state.deliveryConfirmations), ...demo.deliveryConfirmations];
+    this.state.logisticsAdvisories = keepOp(this.state.logisticsAdvisories);
     this.state.riskAssessments = [...keepOp(this.state.riskAssessments), ...demo.riskAssessments];
     this.state.aiRiskAnalyses = keepOp(this.state.aiRiskAnalyses);
     this.state.alerts = [...keepOp(this.state.alerts), ...demo.alerts];
