@@ -26,6 +26,8 @@ const ALL_VALID_ROLES: UserRole[] = [
 
 // Load provisioned Firebase projectId for strict RS256 ID token aud/iss verification
 function loadFirebaseProjectId(): string {
+  const fromEnv = (process.env.FIREBASE_PROJECT_ID || process.env.VITE_FIREBASE_PROJECT_ID || '').trim();
+  if (fromEnv) return fromEnv;
   try {
     const cfgPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
     if (fs.existsSync(cfgPath)) {
@@ -33,12 +35,17 @@ function loadFirebaseProjectId(): string {
       if (parsed.projectId) return parsed.projectId;
     }
   } catch {
-    // Fallback to environment variable
+    // Fallback empty
   }
-  return process.env.FIREBASE_PROJECT_ID || process.env.VITE_FIREBASE_PROJECT_ID || '';
+  return '';
 }
 
 const FIREBASE_PROJECT_ID = loadFirebaseProjectId();
+
+export function getFirebaseProjectId(): string {
+  return FIREBASE_PROJECT_ID;
+}
+
 const GOOGLE_CERTS_URL =
   'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com';
 

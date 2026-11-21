@@ -205,7 +205,9 @@ export interface OfflineIdempotencyRecord {
   replayedFromOffline: boolean;
 }
 
-const DATA_DIR = path.resolve(process.cwd(), 'data');
+const DATA_DIR = process.env.VERCEL
+  ? path.join('/tmp', 'resqflow-data')
+  : path.resolve(process.cwd(), 'data');
 const STORE_FILE = path.join(DATA_DIR, 'resqflow_store.json');
 
 function createDefaultOrganizations(): Organization[] {

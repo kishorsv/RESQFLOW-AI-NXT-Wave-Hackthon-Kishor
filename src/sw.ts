@@ -41,14 +41,15 @@ registerRoute(
   })
 );
 
-// Cache GET /api/v1/* operational reads with NetworkFirst fallback (never cache /api/v1/auth/*)
+// Cache GET /api/v1/* operational reads with NetworkFirst fallback (never cache /api/v1/auth/* or /__/auth/*)
 registerRoute(
   ({ url, request }) =>
     request.method === 'GET' &&
     url.origin === self.location.origin &&
     url.pathname.startsWith('/api/v1/') &&
     !url.pathname.startsWith('/api/v1/auth/') &&
-    !url.pathname.startsWith('/api/v1/analytics/export'),
+    !url.pathname.startsWith('/api/v1/analytics/export') &&
+    !url.pathname.startsWith('/__/'),
   new NetworkFirst({
     cacheName: 'resqflow-api-reads',
     networkTimeoutSeconds: 4,

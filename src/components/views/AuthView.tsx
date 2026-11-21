@@ -5,21 +5,22 @@ import {
   ArrowRight,
   Check,
   CheckCircle2,
+  ExternalLink,
   Eye,
   EyeOff,
   KeyRound,
   Loader2,
   Lock,
   Mail,
+  RefreshCw,
   ShieldCheck,
   User as UserIcon,
 } from 'lucide-react';
 import { apiRequest, setSessionToken } from '../../lib/api';
 import {
-  consumeGoogleRedirectResult,
+  isRunningInIframe,
   mapFirebaseAuthError,
-  signInWithGoogleIdentity,
-  syncFirestoreUserProfile,
+  startGoogleSignInRedirect,
 } from '../../lib/firebase';
 import {
   buildLoginUrl,
@@ -36,7 +37,9 @@ interface AuthViewProps {
   nextPath: string | null;
   resetToken: string | null;
   sessionNotice: string | null;
+  externalError?: string | null;
   onClearSessionNotice: () => void;
+  onClearExternalError?: () => void;
   onAuthenticated: (user: AuthUserProfile, sessionToken: string | null, destination: string) => void;
 }
 
@@ -51,10 +54,13 @@ export const AuthView: React.FC<AuthViewProps> = ({
   nextPath,
   resetToken,
   sessionNotice,
+  externalError = null,
   onClearSessionNotice,
+  onClearExternalError,
   onAuthenticated,
 }) => {
   const destination = useMemo(() => sanitizeReturnPath(nextPath, '/dashboard'), [nextPath]);
+  const embeddedInIframe = useMemo(() => isRunningInIframe(), []);
 
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
@@ -66,6 +72,7 @@ export const AuthView: React.FC<AuthViewProps> = ({
 
   const [submitting, setSubmitting] = useState(false);
   const [googleLoading, setGoogleLoading] = useState(false);
+  const [iframeGoogleNotice, setIframeGoogleNotice] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
@@ -74,65 +81,13 @@ export const AuthView: React.FC<AuthViewProps> = ({
     setError(null);
     setSuccessMessage(null);
     setStatusMessage(null);
+    setIframeGoogleNotice(false);
     if (resetToken) {
       setManualResetToken(resetToken);
     }
   }, [mode, resetToken]);
 
-  // Handle /auth/callback redirect completion cleanly
-  useEffect(() => {
-    if (mode !== 'auth-callback') return;
-    let cancelled = false;
-
-    const completeCallback = async () => {
-      setStatusMessage('Completing authentication...');
-      try {
-        const redirectResult = await consumeGoogleRedirectResult();
-        if (redirectResult) {
-          setStatusMessage('Preparing your command center...');
-          const res = await apiRequest<{
-            authenticated: boolean;
-            user: AuthUserProfile;
-            sessionToken?: string;
-          }>('/auth/firebase-exchange', {
-            method: 'POST',
-            body: { idToken: redirectResult.idToken },
-          });
-          await syncFirestoreUserProfile(redirectResult.user, res.user.role);
-          if (!cancelled) {
-            setSessionToken(res.sessionToken || null);
-            onAuthenticated(res.user, res.sessionToken || null, destination);
-          }
-          return;
-        }
-
-        // Otherwise check if an active server session already exists
-        const sessionRes = await apiRequest<{
-          authenticated: boolean;
-          user: AuthUserProfile | null;
-        }>('/auth/session');
-        if (!cancelled && sessionRes.authenticated && sessionRes.user) {
-          onAuthenticated(sessionRes.user, null, destination);
-          return;
-        }
-
-        if (!cancelled) {
-          setError('No active authentication callback was detected. Please sign in to continue.');
-          setStatusMessage(null);
-        }
-      } catch (err) {
-        if (!cancelled) {
-          setError(mapFirebaseAuthError(err));
-          setStatusMessage(null);
-        }
-      }
-    };
-
-    void completeCallback();
-    return () => {
-      cancelled = true;
-    };
-  }, [mode, destination, onAuthenticated]);
+  const activeError = error || externalError;
 
   const passwordChecks = useMemo(
     () => [
@@ -146,36 +101,29 @@ export const AuthView: React.FC<AuthViewProps> = ({
 
   const allPasswordChecksPass = passwordChecks.every((c) => c.ok);
 
-  const handleGoogleContinue = async () => {
+  const handleGoogleRedirectSignIn = () => {
+    if (submitting || googleLoading) return;
     setError(null);
     setSuccessMessage(null);
+    setIframeGoogleNotice(false);
     onClearSessionNotice();
+    onClearExternalError?.();
+
+    // Google's OAuth consent page sets X-Frame-Options: DENY, so an embedded iframe cannot redirect to Google directly.
+    if (embeddedInIframe) {
+      setIframeGoogleNotice(true);
+      return;
+    }
+
     setGoogleLoading(true);
-    setStatusMessage('Securely connecting...');
+    setStatusMessage('Redirecting to Google...');
 
-    try {
-      const { user: fbUser, idToken } = await signInWithGoogleIdentity();
-      setStatusMessage('Completing authentication...');
-
-      const res = await apiRequest<{
-        authenticated: boolean;
-        user: AuthUserProfile;
-        sessionToken?: string;
-      }>('/auth/firebase-exchange', {
-        method: 'POST',
-        body: { idToken },
-      });
-
-      setStatusMessage('Preparing your command center...');
-      await syncFirestoreUserProfile(fbUser, res.user.role);
-      setSessionToken(res.sessionToken || null);
-      onAuthenticated(res.user, res.sessionToken || null, destination);
-    } catch (err) {
+    // Invoke redirect directly from the user click handler without unrelated async delays
+    void startGoogleSignInRedirect(destination).catch((err) => {
       setError(mapFirebaseAuthError(err));
       setStatusMessage(null);
-    } finally {
       setGoogleLoading(false);
-    }
+    });
   };
 
   const handleLoginSubmit = async (e: React.FormEvent) => {
@@ -183,6 +131,7 @@ export const AuthView: React.FC<AuthViewProps> = ({
     setError(null);
     setSuccessMessage(null);
     onClearSessionNotice();
+    onClearExternalError?.();
 
     const trimmedEmail = email.trim();
     if (!trimmedEmail || !password) {
@@ -217,6 +166,7 @@ export const AuthView: React.FC<AuthViewProps> = ({
     setError(null);
     setSuccessMessage(null);
     onClearSessionNotice();
+    onClearExternalError?.();
 
     if (name.trim().length < 2) {
       setError('Please enter your full name (at least 2 characters).');
@@ -266,6 +216,7 @@ export const AuthView: React.FC<AuthViewProps> = ({
     e.preventDefault();
     setError(null);
     setSuccessMessage(null);
+    onClearExternalError?.();
 
     if (!email.trim()) {
       setError('Please enter your account email address.');
@@ -290,6 +241,7 @@ export const AuthView: React.FC<AuthViewProps> = ({
     e.preventDefault();
     setError(null);
     setSuccessMessage(null);
+    onClearExternalError?.();
 
     if (!manualResetToken.trim()) {
       setError('Please provide a valid password reset token.');
@@ -321,6 +273,7 @@ export const AuthView: React.FC<AuthViewProps> = ({
   };
 
   const busy = submitting || googleLoading;
+  const fullTabUrl = typeof window !== 'undefined' ? window.location.href : '/login';
 
   return (
     <div className="min-h-screen bg-[#070B14] text-[#F7F9FF] flex flex-col relative overflow-hidden">
@@ -376,7 +329,7 @@ export const AuthView: React.FC<AuthViewProps> = ({
               {mode === 'signup' && 'Create your responder account'}
               {mode === 'forgot-password' && 'Reset your password'}
               {mode === 'reset-password' && 'Set a new password'}
-              {mode === 'auth-callback' && 'Completing authentication'}
+              {mode === 'auth-callback' && 'Authentication callback'}
             </h1>
             <p className="text-sm text-[#A0AEC0] leading-relaxed">
               {mode === 'login' &&
@@ -388,7 +341,7 @@ export const AuthView: React.FC<AuthViewProps> = ({
               {mode === 'reset-password' &&
                 'Enter your reset token and choose a strong new password.'}
               {mode === 'auth-callback' &&
-                'Verifying your identity token and initializing your secure command session.'}
+                'No active authentication callback was detected for this tab. Sign in below to establish your session.'}
             </p>
           </div>
 
@@ -403,14 +356,51 @@ export const AuthView: React.FC<AuthViewProps> = ({
             </div>
           )}
 
-          {/* Error Alert */}
-          {error && (
+          {/* Embedded Preview Iframe Notice (Google blocks iframe OAuth via X-Frame-Options: DENY) */}
+          {iframeGoogleNotice && (
+            <div
+              role="status"
+              className="p-3.5 rounded-xl border border-[#35C8F5]/35 bg-[#35C8F5]/10 text-xs text-[#C6F1FF] space-y-2.5 leading-relaxed"
+            >
+              <div className="flex items-start gap-2.5">
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-[#35C8F5]" />
+                <span>
+                  Google Sign-In redirects cannot open inside an embedded preview frame. Open RESQFLOW AI in a full browser tab to continue with Google, or sign in with email and password below.
+                </span>
+              </div>
+              <a
+                href={fullTabUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="w-full h-9 px-3 rounded-[9px] bg-[#35C8F5]/20 hover:bg-[#35C8F5]/30 border border-[#35C8F5]/40 text-white font-medium inline-flex items-center justify-center gap-2 transition-colors"
+              >
+                <span>Open in Full Browser Tab</span>
+                <ExternalLink className="w-3.5 h-3.5" />
+              </a>
+            </div>
+          )}
+
+          {/* Provider / Validation Error Alert with Retry Action */}
+          {activeError && (
             <div
               role="alert"
-              className="p-3.5 rounded-xl border border-[#FF5C70]/40 bg-[#FF5C70]/12 text-xs text-[#FFB3BD] flex items-start gap-2.5 leading-relaxed"
+              className="p-3.5 rounded-xl border border-[#FF5C70]/40 bg-[#FF5C70]/12 text-xs text-[#FFB3BD] space-y-2.5 leading-relaxed"
             >
-              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-[#FF5C70]" />
-              <span>{error}</span>
+              <div className="flex items-start gap-2.5">
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-[#FF5C70]" />
+                <span>{activeError}</span>
+              </div>
+              {(mode === 'login' || mode === 'signup') && !embeddedInIframe && (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={handleGoogleRedirectSignIn}
+                  className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-white hover:text-[#CBD5E1] underline underline-offset-2"
+                >
+                  <RefreshCw className="w-3 h-3" />
+                  <span>Retry Google Sign-In</span>
+                </button>
+              )}
             </div>
           )}
 
@@ -434,8 +424,17 @@ export const AuthView: React.FC<AuthViewProps> = ({
           )}
 
           {/* Auth Callback Fallback Action */}
-          {mode === 'auth-callback' && !statusMessage && (
-            <div className="pt-2">
+          {mode === 'auth-callback' && (
+            <div className="space-y-3 pt-1">
+              <button
+                type="button"
+                disabled={busy}
+                onClick={handleGoogleRedirectSignIn}
+                className="w-full h-11 px-4 rounded-[10px] border border-white/15 bg-[#111A2A] hover:bg-[#172338] disabled:opacity-60 text-sm font-medium text-[#F7F9FF] inline-flex items-center justify-center gap-2.5 transition-colors"
+              >
+                <RefreshCw className="w-4 h-4 text-[#7185FF]" />
+                <span>Try Google Sign-In Again</span>
+              </button>
               <button
                 type="button"
                 onClick={() => navigateTo(buildLoginUrl(nextPath), { replace: true })}
@@ -447,14 +446,15 @@ export const AuthView: React.FC<AuthViewProps> = ({
             </div>
           )}
 
-          {/* Google Sign-In Button for Login & Signup */}
+          {/* Google Redirect Sign-In Button for Login & Signup */}
           {(mode === 'login' || mode === 'signup') && (
             <div className="space-y-4">
               <button
                 type="button"
                 disabled={busy}
-                onClick={() => void handleGoogleContinue()}
-                className="w-full h-11 px-4 rounded-[10px] border border-white/15 bg-[#111A2A] hover:bg-[#172338] disabled:opacity-60 text-sm font-medium text-[#F7F9FF] inline-flex items-center justify-center gap-3 transition-colors"
+                onClick={handleGoogleRedirectSignIn}
+                aria-busy={googleLoading}
+                className="w-full h-11 px-4 rounded-[10px] border border-white/15 bg-[#111A2A] hover:bg-[#172338] disabled:opacity-60 text-sm font-medium text-[#F7F9FF] inline-flex items-center justify-center gap-3 transition-colors cursor-pointer disabled:cursor-not-allowed"
               >
                 {googleLoading ? (
                   <Loader2 className="w-4 h-4 animate-spin text-[#7185FF]" />
@@ -478,7 +478,13 @@ export const AuthView: React.FC<AuthViewProps> = ({
                     />
                   </svg>
                 )}
-                <span>{mode === 'signup' ? 'Continue with Google' : 'Sign in with Google'}</span>
+                <span>
+                  {googleLoading
+                    ? 'Redirecting to Google...'
+                    : mode === 'signup'
+                      ? 'Continue with Google'
+                      : 'Sign in with Google'}
+                </span>
               </button>
 
               <div className="flex items-center gap-3 text-[11px] uppercase tracking-[0.12em] text-[#64748B]">

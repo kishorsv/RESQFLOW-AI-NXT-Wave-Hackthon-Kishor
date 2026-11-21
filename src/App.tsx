@@ -55,7 +55,10 @@ import { BrandMark } from './components/ui/BrandMark';
 import { DashboardSkeleton } from './components/ui/DesignPrimitives';
 import {
   auth,
+  clearGoogleRedirectPending,
+  consumeGoogleRedirectResult,
   mapFirebaseAuthError,
+  readGoogleRedirectPending,
   signInWithGoogleWorkspace,
   signOutGoogle,
   subscribeWorkspaceToken,
@@ -161,6 +164,10 @@ export default function App() {
   // Authoritative Auth & Session State
   const [authUser, setAuthUser] = useState<AuthUserProfile | null>(null);
   const [authLoading, setAuthLoading] = useState<boolean>(true);
+  const [completingGoogleRedirect, setCompletingGoogleRedirect] = useState<boolean>(() =>
+    Boolean(readGoogleRedirectPending())
+  );
+  const [redirectAuthError, setRedirectAuthError] = useState<string | null>(null);
   const [sessionNotice, setSessionNotice] = useState<string | null>(null);
   const [authError, setAuthError] = useState<string | null>(null);
   const explicitSignOutRef = useRef<boolean>(false);
@@ -293,32 +300,113 @@ export default function App() {
     let active = true;
     testFirestoreConnection().catch(() => {});
 
+    const exchangeFirebaseUser = async (
+      firebaseUser: User,
+      idToken: string,
+      redirectDestination: string | null
+    ): Promise<boolean> => {
+      const exchanged = await apiRequest<{
+        authenticated: boolean;
+        user: AuthUserProfile;
+        sessionToken?: string;
+      }>('/auth/firebase-exchange', {
+        method: 'POST',
+        body: { idToken },
+      });
+      if (!active || !exchanged.authenticated || !exchanged.user) return false;
+      await syncFirestoreUserProfile(firebaseUser, exchanged.user.role);
+      if (!active) return false;
+      setSessionToken(exchanged.sessionToken || null);
+      setAuthUser(exchanged.user);
+      setRedirectAuthError(null);
+      setSessionNotice(null);
+      broadcastAuthChange('SIGNED_IN');
+      if (redirectDestination) {
+        navigateTo(sanitizeReturnPath(redirectDestination, '/dashboard'), { replace: true });
+      }
+      return true;
+    };
+
     const bootstrapAuth = async () => {
+      const pendingRedirect = readGoogleRedirectPending();
+      const currentRoute = parseAppRoute();
+      const fallbackNext = pendingRedirect?.next || currentRoute.next || '/dashboard';
+
       try {
+        // 1. Always resolve any pending Google OAuth redirect callback first
+        const redirectOutcome = await consumeGoogleRedirectResult();
+        if (!active) return;
+
+        if (redirectOutcome.status === 'success') {
+          clearGoogleRedirectPending();
+          try {
+            await exchangeFirebaseUser(redirectOutcome.user, redirectOutcome.idToken, fallbackNext);
+          } catch (err) {
+            if (active) {
+              setRedirectAuthError(
+                err instanceof Error
+                  ? err.message
+                  : 'Google sign-in succeeded, but creating your RESQFLOW AI session failed. Please try again.'
+              );
+            }
+          }
+          return;
+        }
+
+        if (redirectOutcome.status === 'error') {
+          clearGoogleRedirectPending();
+          setRedirectAuthError(redirectOutcome.error);
+          return;
+        }
+
+        // 2. Restore existing HttpOnly server session
         const restored = await verifyServerSession();
         if (!active) return;
-        if (!restored && auth.currentUser && !explicitSignOutRef.current) {
-          // Seamless recovery for Firebase Google users if cross-site cookie was restricted
+        if (restored) {
+          if (pendingRedirect) {
+            clearGoogleRedirectPending();
+            navigateTo(sanitizeReturnPath(pendingRedirect.next, '/dashboard'), { replace: true });
+          }
+          return;
+        }
+
+        // 3. Wait for Firebase persisted auth state (handles Safari/Chrome redirect where currentUser populates directly)
+        try {
+          await auth.authStateReady();
+        } catch {
+          // ignore
+        }
+        if (!active) return;
+
+        if (auth.currentUser && !explicitSignOutRef.current) {
           try {
             const idToken = await auth.currentUser.getIdToken();
-            const exchanged = await apiRequest<{
-              authenticated: boolean;
-              user: AuthUserProfile;
-              sessionToken?: string;
-            }>('/auth/firebase-exchange', {
-              method: 'POST',
-              body: { idToken },
-            });
-            if (active && exchanged.authenticated && exchanged.user) {
-              setSessionToken(exchanged.sessionToken || null);
-              setAuthUser(exchanged.user);
+            const ok = await exchangeFirebaseUser(
+              auth.currentUser,
+              idToken,
+              pendingRedirect ? pendingRedirect.next : null
+            );
+            clearGoogleRedirectPending();
+            if (ok) return;
+          } catch (err) {
+            if (pendingRedirect && active) {
+              setRedirectAuthError(mapFirebaseAuthError(err));
             }
-          } catch {
-            // Stay signed out cleanly
           }
         }
+
+        // 4. User returned from a Google redirect attempt but no credential materialized (cancelled or browser blocked cross-site storage)
+        if (pendingRedirect && active) {
+          clearGoogleRedirectPending();
+          setRedirectAuthError(
+            'Google Sign-In did not complete after returning from Google. This happens if sign-in was cancelled or if your browser blocked third-party redirect storage. Click "Sign in with Google" to retry, or sign in with email and password.'
+          );
+        }
       } finally {
-        if (active) setAuthLoading(false);
+        if (active) {
+          setCompletingGoogleRedirect(false);
+          setAuthLoading(false);
+        }
       }
     };
 
@@ -701,7 +789,7 @@ export default function App() {
     );
   }
 
-  // 2. Auth Loading Guard — prevents dashboard flash before auth verification & prevents login flash while session restores
+  // 2. Auth Loading Guard — prevents dashboard flash before auth verification & prevents login flash while session/redirect restores
   if (authLoading) {
     return (
       <div className="min-h-screen bg-[#070B14] text-[#F7F9FF] flex flex-col items-center justify-center p-6">
@@ -710,8 +798,8 @@ export default function App() {
           <div className="flex items-center gap-2.5 text-sm font-medium text-[#CBD5E1]">
             <Loader2 className="w-4 h-4 animate-spin text-[#7185FF]" />
             <span>
-              {route.kind === 'auth-callback'
-                ? 'Completing authentication...'
+              {completingGoogleRedirect || route.kind === 'auth-callback'
+                ? 'Completing Google authentication...'
                 : 'Verifying your secure session...'}
             </span>
           </div>
@@ -747,7 +835,9 @@ export default function App() {
         nextPath={route.next}
         resetToken={route.resetToken}
         sessionNotice={sessionNotice}
+        externalError={redirectAuthError}
         onClearSessionNotice={() => setSessionNotice(null)}
+        onClearExternalError={() => setRedirectAuthError(null)}
         onAuthenticated={handleAuthenticated}
       />
     );

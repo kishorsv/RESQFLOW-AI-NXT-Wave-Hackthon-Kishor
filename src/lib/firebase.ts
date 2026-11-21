@@ -5,6 +5,7 @@ import {
   GoogleAuthProvider,
   onAuthStateChanged,
   signInWithPopup,
+  signInWithRedirect,
   signOut,
   type User,
 } from 'firebase/auth';
@@ -48,7 +49,25 @@ export interface FirestoreErrorInfo {
   };
 }
 
-const cfg = firebaseConfig as typeof firebaseConfig & { firestoreDatabaseId?: string };
+const rawCfg = firebaseConfig as typeof firebaseConfig & { firestoreDatabaseId?: string };
+const envOverrideActive = Boolean(import.meta.env.VITE_FIREBASE_API_KEY && import.meta.env.VITE_FIREBASE_PROJECT_ID);
+const cfg = envOverrideActive
+  ? {
+      ...rawCfg,
+      apiKey: import.meta.env.VITE_FIREBASE_API_KEY as string,
+      authDomain:
+        (import.meta.env.VITE_FIREBASE_AUTH_DOMAIN as string) ||
+        `${import.meta.env.VITE_FIREBASE_PROJECT_ID}.firebaseapp.com`,
+      projectId: import.meta.env.VITE_FIREBASE_PROJECT_ID as string,
+      storageBucket:
+        (import.meta.env.VITE_FIREBASE_STORAGE_BUCKET as string) ||
+        `${import.meta.env.VITE_FIREBASE_PROJECT_ID}.firebasestorage.app`,
+      messagingSenderId: (import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID as string) || rawCfg.messagingSenderId,
+      appId: (import.meta.env.VITE_FIREBASE_APP_ID as string) || rawCfg.appId,
+      firestoreDatabaseId: (import.meta.env.VITE_FIREBASE_DATABASE_ID as string) || '(default)',
+    }
+  : rawCfg;
+
 const app = getApps().length > 0 ? getApp() : initializeApp(cfg);
 export const auth = getAuth(app);
 export const db = getFirestore(
@@ -57,6 +76,7 @@ export const db = getFirestore(
 );
 export const firebaseProjectId = cfg.projectId;
 export const firebaseAuthDomain = cfg.authDomain;
+export const firebaseOAuthClientId = rawCfg.oAuthClientId || '';
 
 export const WORKSPACE_SCOPES = [
   'https://www.googleapis.com/auth/drive.readonly',
@@ -105,6 +125,75 @@ onAuthStateChanged(auth, (user) => {
   }
 });
 
+// ============================================================================
+// REDIRECT-BASED GOOGLE AUTH STATE HELPERS (Non-sensitive UI intent only)
+// ============================================================================
+
+const REDIRECT_INTENT_KEY = 'resqflow_google_redirect_intent';
+const REDIRECT_INTENT_TTL_MS = 10 * 60 * 1000;
+
+export interface GoogleRedirectIntent {
+  next: string;
+  startedAt: number;
+}
+
+export function markGoogleRedirectPending(nextPath: string): void {
+  try {
+    if (typeof sessionStorage !== 'undefined') {
+      const payload: GoogleRedirectIntent = {
+        next: nextPath || '/dashboard',
+        startedAt: Date.now(),
+      };
+      sessionStorage.setItem(REDIRECT_INTENT_KEY, JSON.stringify(payload));
+    }
+  } catch {
+    // Ignore restricted storage contexts
+  }
+}
+
+export function readGoogleRedirectPending(): GoogleRedirectIntent | null {
+  try {
+    if (typeof sessionStorage === 'undefined') return null;
+    const raw = sessionStorage.getItem(REDIRECT_INTENT_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<GoogleRedirectIntent>;
+    if (!parsed || typeof parsed.startedAt !== 'number') {
+      sessionStorage.removeItem(REDIRECT_INTENT_KEY);
+      return null;
+    }
+    if (Date.now() - parsed.startedAt > REDIRECT_INTENT_TTL_MS) {
+      sessionStorage.removeItem(REDIRECT_INTENT_KEY);
+      return null;
+    }
+    return {
+      next: typeof parsed.next === 'string' ? parsed.next : '/dashboard',
+      startedAt: parsed.startedAt,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function clearGoogleRedirectPending(): void {
+  try {
+    if (typeof sessionStorage !== 'undefined') {
+      sessionStorage.removeItem(REDIRECT_INTENT_KEY);
+    }
+  } catch {
+    // Ignore
+  }
+}
+
+export function isRunningInIframe(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    return window.self !== window.top;
+  } catch {
+    // Cross-origin frame access throws SecurityError -> definitely embedded in an iframe
+    return true;
+  }
+}
+
 export function mapFirebaseAuthError(error: unknown): string {
   const code =
     typeof error === 'object' && error !== null && 'code' in error
@@ -113,14 +202,12 @@ export function mapFirebaseAuthError(error: unknown): string {
   const rawMessage = error instanceof Error ? error.message : String(error || '');
 
   switch (code) {
-    case 'auth/popup-closed-by-user':
-      return 'Google Sign-In window was closed before completing authentication. Please try again.';
-    case 'auth/cancelled-popup-request':
-      return 'Another sign-in window is already open. Please complete or close it and try again.';
-    case 'auth/popup-blocked':
-      return 'Your browser blocked the Google Sign-In popup. Allow popups for this site or sign in with email and password.';
+    case 'auth/redirect-cancelled-by-user':
+      return 'Google Sign-In was cancelled before completing authorization. Click below to try again.';
+    case 'auth/redirect-operation-pending':
+      return 'A Google Sign-In redirect is already in progress. Please wait for it to finish.';
     case 'auth/unauthorized-domain':
-      return `This domain (${typeof window !== 'undefined' ? window.location.hostname : 'current host'}) is not yet listed under Firebase Console → Authentication → Settings → Authorized domains.`;
+      return `This domain (${typeof window !== 'undefined' ? window.location.hostname : 'current host'}) is not yet authorized in Firebase project "${firebaseProjectId}". Add it under Firebase Console → Authentication → Settings → Authorized domains, or sign in with email & password.`;
     case 'auth/operation-not-allowed':
       return 'Google Sign-In is currently disabled in the Firebase project configuration. Enable Google under Firebase Console → Authentication → Sign-in method.';
     case 'auth/network-request-failed':
@@ -129,11 +216,19 @@ export function mapFirebaseAuthError(error: unknown): string {
       return 'This account has been disabled by an administrator.';
     case 'auth/account-exists-with-different-credential':
       return 'An account already exists with this email using a different sign-in method.';
+    case 'auth/web-storage-unsupported':
+      return 'Browser storage is disabled or restricted, which prevented completing the Google redirect. Enable cookies/storage for this site or sign in with email and password.';
     case 'auth/too-many-requests':
       return 'Too many sign-in attempts. Please wait a moment before trying again.';
+    case 'auth/popup-closed-by-user':
+      return 'Google authorization window was closed before finishing. Please try again.';
+    case 'auth/cancelled-popup-request':
+      return 'Another Google authorization request is already open.';
+    case 'auth/popup-blocked':
+      return 'The browser blocked the Workspace authorization window. Please allow popups for Google Workspace Hub.';
     default:
       if (rawMessage.includes('auth/unauthorized-domain')) {
-        return `This domain (${typeof window !== 'undefined' ? window.location.hostname : 'current host'}) must be added to Firebase Authorized Domains.`;
+        return `This domain (${typeof window !== 'undefined' ? window.location.hostname : 'current host'}) must be added to Firebase Authorized Domains for project "${firebaseProjectId}".`;
       }
       return rawMessage || 'Google authentication failed. Please try again.';
   }
@@ -232,35 +327,41 @@ export async function syncFirestoreUserProfile(
 }
 
 /**
- * Standard Google Sign-In for RESQFLOW AI authentication (identity scopes only).
- * Does NOT request restricted Google Workspace scopes so login succeeds cleanly
- * without triggering Workspace OAuth verification blocks.
+ * Primary Google Sign-In flow using Firebase's redirect-based OAuth navigation
+ * (`signInWithRedirect`) — zero popups, zero `window.open`, standard identity scopes only.
+ * Must be invoked directly from a user click event so navigation stays bound to the gesture.
  */
-export async function signInWithGoogleIdentity(): Promise<{
-  user: User;
-  idToken: string;
-}> {
+export async function startGoogleSignInRedirect(nextPath = '/dashboard'): Promise<void> {
   const provider = new GoogleAuthProvider();
   provider.setCustomParameters({ prompt: 'select_account' });
-  const result = await signInWithPopup(auth, provider);
-  const idToken = await result.user.getIdToken();
-  return { user: result.user, idToken };
+  markGoogleRedirectPending(nextPath);
+  try {
+    await signInWithRedirect(auth, provider);
+  } catch (err) {
+    clearGoogleRedirectPending();
+    throw err;
+  }
 }
 
+export type GoogleRedirectOutcome =
+  | { status: 'success'; user: User; idToken: string }
+  | { status: 'none' }
+  | { status: 'error'; error: string };
+
 /**
- * Checks whether a pending OAuth redirect completed on return to /auth/callback.
+ * Resolves a completed Firebase OAuth redirect callback (`getRedirectResult`).
+ * Surfaces real Firebase Auth provider errors rather than swallowing them.
  */
-export async function consumeGoogleRedirectResult(): Promise<{
-  user: User;
-  idToken: string;
-} | null> {
+export async function consumeGoogleRedirectResult(): Promise<GoogleRedirectOutcome> {
   try {
     const result = await getRedirectResult(auth);
-    if (!result?.user) return null;
+    if (!result?.user) {
+      return { status: 'none' };
+    }
     const idToken = await result.user.getIdToken();
-    return { user: result.user, idToken };
-  } catch {
-    return null;
+    return { status: 'success', user: result.user, idToken };
+  } catch (err) {
+    return { status: 'error', error: mapFirebaseAuthError(err) };
   }
 }
 
@@ -292,6 +393,7 @@ export async function signInWithGoogleWorkspace(includeWorkspaceScopes = true): 
 }
 
 export async function signOutGoogle(): Promise<void> {
+  clearGoogleRedirectPending();
   setWorkspaceAccessToken(null);
   try {
     await signOut(auth);

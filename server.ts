@@ -5,7 +5,6 @@ import path from 'node:path';
 import { v4 as uuidv4 } from 'uuid';
 import { WebSocketServer } from 'ws';
 import { z } from 'zod';
-import { createServer as createViteServer } from 'vite';
 import type {
   AISimulationType,
   CoordinationAgentId,
@@ -139,6 +138,7 @@ import {
 } from './server/logisticsEngine.ts';
 import {
   createAuthRouter,
+  getFirebaseProjectId,
   resolveSessionFromRawUpgrade,
   verifyCsrfForCookieAuth,
 } from './server/auth.ts';
@@ -167,6 +167,43 @@ function csvEscape(val: unknown): string {
 
 const app = express();
 app.set('trust proxy', 1);
+
+// Same-origin Firebase Auth redirect handler proxy (Firebase Redirect Best Practices Option 3)
+// Strictly forwards ONLY /__/auth/* and /__/firebase/init.json to this project's firebaseapp.com host
+const firebaseAuthProxyHandler: express.RequestHandler = async (req, res) => {
+  const projectId = getFirebaseProjectId();
+  if (!projectId || !/^[a-z0-9-]+$/i.test(projectId)) {
+    return res.status(503).send('Firebase project ID is not configured.');
+  }
+  const targetHost = `${projectId}.firebaseapp.com`;
+  const targetUrl = `https://${targetHost}${req.originalUrl}`;
+  try {
+    const upstream = await fetch(targetUrl, {
+      method: req.method,
+      redirect: 'manual',
+      headers: {
+        accept: String(req.header('accept') || '*/*'),
+        'user-agent': String(req.header('user-agent') || 'resqflow-auth-proxy'),
+      },
+    });
+    res.status(upstream.status);
+    upstream.headers.forEach((value, key) => {
+      const lower = key.toLowerCase();
+      if (lower === 'content-encoding' || lower === 'transfer-encoding' || lower === 'content-length') {
+        return;
+      }
+      res.setHeader(key, value);
+    });
+    const buf = Buffer.from(await upstream.arrayBuffer());
+    return res.send(buf);
+  } catch {
+    return res.status(502).send('Unable to reach Firebase authentication handler.');
+  }
+};
+
+app.all('/__/auth/*', firebaseAuthProxyHandler);
+app.get('/__/firebase/init.json', firebaseAuthProxyHandler);
+
 app.use(express.json({ limit: '50mb' }));
 app.use(rateLimit(360));
 app.use(attachActor);
@@ -5688,12 +5725,16 @@ api.post('/demo/reset', requirePermission('admin:reset_demo'), (req: AuthedReque
 
 app.use('/api/v1', api);
 
+ensureAgentRegistrySeeded();
+
+export { app };
+export default app;
+
 // ============================================================================
 // SERVER BOOTSTRAP + DUAL WEBSOCKET UPGRADE + VITE MIDDLEWARE
 // ============================================================================
 
 async function startServer() {
-  ensureAgentRegistrySeeded();
   initProactiveTriggerEngine();
 
   const server = http.createServer(app);
@@ -5729,6 +5770,7 @@ async function startServer() {
   });
 
   if (!isProduction) {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: {
         middlewareMode: true,
@@ -5753,7 +5795,9 @@ async function startServer() {
   });
 }
 
-startServer().catch((err) => {
-  console.error('Failed to start RESQFLOW AI server:', err);
-  process.exit(1);
-});
+if (!process.env.VERCEL) {
+  startServer().catch((err) => {
+    console.error('Failed to start RESQFLOW AI server:', err);
+    process.exit(1);
+  });
+}
