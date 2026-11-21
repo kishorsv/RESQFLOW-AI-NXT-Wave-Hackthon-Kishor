@@ -875,7 +875,7 @@ export const WarehousesInventoryView: React.FC<WarehousesInventoryViewProps> = (
                   setShowReceiveModal(true);
                 }}
                 disabled={warehouses.length === 0}
-                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white text-xs font-medium disabled:opacity-40"
+                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[#5869E8] hover:bg-[#4758D6] dark:bg-[#6D7CFF] dark:hover:bg-[#8190FF] text-white text-xs font-medium disabled:opacity-40"
               >
                 <ArrowDownLeft className="w-3.5 h-3.5" />
                 Receive Stock
@@ -1108,7 +1108,7 @@ export const WarehousesInventoryView: React.FC<WarehousesInventoryViewProps> = (
                 });
                 setShowWhModal(true);
               }}
-              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white text-xs font-medium"
+              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[#5869E8] hover:bg-[#4758D6] dark:bg-[#6D7CFF] dark:hover:bg-[#8190FF] text-white text-xs font-medium"
             >
               <Plus className="w-3.5 h-3.5" />
               Register Warehouse
@@ -1346,7 +1346,7 @@ export const WarehousesInventoryView: React.FC<WarehousesInventoryViewProps> = (
               type="button"
               onClick={() => setShowReservationModal(true)}
               disabled={inventory.length === 0}
-              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white text-xs font-medium disabled:opacity-40"
+              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[#5869E8] hover:bg-[#4758D6] dark:bg-[#6D7CFF] dark:hover:bg-[#8190FF] text-white text-xs font-medium disabled:opacity-40"
             >
               <Plus className="w-3.5 h-3.5" />
               Reserve Stock
@@ -1566,7 +1566,7 @@ export const WarehousesInventoryView: React.FC<WarehousesInventoryViewProps> = (
               type="button"
               onClick={() => setShowBatchModal(true)}
               disabled={inventory.length === 0}
-              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white text-xs font-medium disabled:opacity-40"
+              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[#5869E8] hover:bg-[#4758D6] dark:bg-[#6D7CFF] dark:hover:bg-[#8190FF] text-white text-xs font-medium disabled:opacity-40"
             >
               <Plus className="w-3.5 h-3.5" />
               Register Batch / Lot
@@ -1680,7 +1680,7 @@ export const WarehousesInventoryView: React.FC<WarehousesInventoryViewProps> = (
               type="button"
               onClick={() => setShowSupplyModal(true)}
               disabled={warehouses.length === 0}
-              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white text-xs font-medium disabled:opacity-40"
+              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[#5869E8] hover:bg-[#4758D6] dark:bg-[#6D7CFF] dark:hover:bg-[#8190FF] text-white text-xs font-medium disabled:opacity-40"
             >
               <Plus className="w-3.5 h-3.5" />
               Register Incoming Supply
@@ -1944,7 +1944,7 @@ export const WarehousesInventoryView: React.FC<WarehousesInventoryViewProps> = (
               <button
                 type="submit"
                 disabled={busy === 'wh'}
-                className="px-4 py-1.5 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white font-medium"
+                className="px-4 py-1.5 rounded-lg bg-[#5869E8] hover:bg-[#4758D6] dark:bg-[#6D7CFF] dark:hover:bg-[#8190FF] text-white font-medium"
               >
                 {editingWh ? 'Save Changes' : 'Register Warehouse'}
               </button>

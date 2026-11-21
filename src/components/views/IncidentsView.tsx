@@ -437,7 +437,7 @@ export const IncidentsView: React.FC<IncidentsViewProps> = ({ mode, incidents, o
         <button
           type="button"
           onClick={() => setShowCreate(true)}
-          className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white text-sm font-medium"
+          className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-[#5869E8] hover:bg-[#4758D6] dark:bg-[#6D7CFF] dark:hover:bg-[#8190FF] text-white text-sm font-medium"
         >
           <Plus className="w-4 h-4" />
           Report New Incident
@@ -515,7 +515,7 @@ export const IncidentsView: React.FC<IncidentsViewProps> = ({ mode, incidents, o
               onClick={() => setSevFilter(s)}
               className={`px-2.5 py-1.5 rounded-lg border capitalize font-medium ${
                 sevFilter === s
-                  ? 'border-cyan-500 bg-cyan-500/10 text-cyan-700 dark:text-cyan-300'
+                  ? 'border-[#5869E8]/50 dark:border-[#6D7CFF]/55 bg-[#5869E8]/10 dark:bg-[#6D7CFF]/16 text-[#5869E8] dark:text-[#A5B0FF]'
                   : 'border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-400'
               }`}
             >
@@ -656,7 +656,7 @@ export const IncidentsView: React.FC<IncidentsViewProps> = ({ mode, incidents, o
                         'Deterministic Risk v2.0 & live weather assessment completed.'
                       )
                     }
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white text-xs font-medium"
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#5869E8] hover:bg-[#4758D6] dark:bg-[#6D7CFF] dark:hover:bg-[#8190FF] text-white text-xs font-medium"
                   >
                     <Gauge className="w-3.5 h-3.5" />
                     Assess Risk
@@ -1079,7 +1079,7 @@ export const IncidentsView: React.FC<IncidentsViewProps> = ({ mode, incidents, o
                   <button
                     type="submit"
                     disabled={!reportForm.summary.trim() || busyId === selected.id}
-                    className="sm:col-span-2 px-3 py-2 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white font-medium disabled:opacity-50"
+                    className="sm:col-span-2 px-3 py-2 rounded-lg bg-[#5869E8] hover:bg-[#4758D6] dark:bg-[#6D7CFF] dark:hover:bg-[#8190FF] text-white font-medium disabled:opacity-50"
                   >
                     Attach Field Report
                   </button>
@@ -1148,7 +1148,7 @@ export const IncidentsView: React.FC<IncidentsViewProps> = ({ mode, incidents, o
                       type="button"
                       disabled={coordBusy}
                       onClick={startIncidentCoordination}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white text-xs font-medium disabled:opacity-60 whitespace-nowrap"
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#5869E8] hover:bg-[#4758D6] dark:bg-[#6D7CFF] dark:hover:bg-[#8190FF] text-white text-xs font-medium disabled:opacity-60 whitespace-nowrap"
                     >
                       <RefreshCw className={`w-3 h-3 ${coordBusy ? 'animate-spin' : ''}`} />
                       {coordBusy ? 'Coordinating 8 Agents...' : coordSessions.length > 0 ? 'Reassess Incident' : 'Start AI Coordination'}
@@ -1402,7 +1402,7 @@ export const IncidentsView: React.FC<IncidentsViewProps> = ({ mode, incidents, o
               <button
                 type="submit"
                 disabled={busyId === 'create'}
-                className="px-4 py-2 rounded-lg text-xs font-medium bg-cyan-600 hover:bg-cyan-500 text-white"
+                className="px-4 py-2 rounded-lg text-xs font-medium bg-[#5869E8] hover:bg-[#4758D6] dark:bg-[#6D7CFF] dark:hover:bg-[#8190FF] text-white"
               >
                 {busyId === 'create' ? 'Submitting...' : 'Submit Incident'}
               </button>
@@ -1509,7 +1509,7 @@ export const IncidentsView: React.FC<IncidentsViewProps> = ({ mode, incidents, o
               <button
                 type="submit"
                 disabled={busyId === selected.id}
-                className="px-4 py-2 rounded-lg text-xs font-medium bg-cyan-600 hover:bg-cyan-500 text-white"
+                className="px-4 py-2 rounded-lg text-xs font-medium bg-[#5869E8] hover:bg-[#4758D6] dark:bg-[#6D7CFF] dark:hover:bg-[#8190FF] text-white"
               >
                 Save &amp; Reassess
               </button>

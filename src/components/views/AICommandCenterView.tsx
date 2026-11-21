@@ -481,24 +481,27 @@ export const AICommandCenterView: React.FC<AICommandCenterViewProps> = ({
   return (
     <div className="space-y-5">
       {/* Header */}
-      <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3 pb-3 border-b border-slate-200 dark:border-slate-800">
-        <div>
-          <h1 className="text-xl font-semibold text-slate-900 dark:text-white tracking-tight">
+      <div className="flex flex-col lg:flex-row lg:items-end lg:justify-between gap-4 pb-4 border-b border-[var(--rf-border-default)]">
+        <div className="space-y-1">
+          <div className="text-xs font-medium text-[#5869E8] dark:text-[#35C8F5]">
+            Multi-Agent Orchestration · {mode === 'demo' ? 'Sandbox Demo' : 'Operational Mode'}
+          </div>
+          <h1 className="text-2xl sm:text-[28px] font-bold text-[var(--rf-text-primary)] tracking-tight">
             AI Coordination Command Center
           </h1>
-          <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-            Evidence-grounded 8-agent orchestration, deterministic safety validation, human approval gate &amp; isolated scenario simulation ({mode.toUpperCase()} mode)
+          <p className="text-sm text-[var(--rf-text-muted)] max-w-2xl">
+            Evidence-grounded 8-agent orchestration, deterministic safety validation, commander approval gate, and isolated scenario simulation.
           </p>
         </div>
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex items-center gap-2.5 shrink-0">
           <button
             type="button"
             onClick={loadOverview}
             disabled={busy}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap"
+            className="rf-btn-secondary min-h-[38px] text-xs"
           >
-            <RefreshCw className="w-3.5 h-3.5" />
-            Refresh
+            <RefreshCw className={`w-3.5 h-3.5 ${busy ? 'animate-spin' : ''}`} />
+            <span>Refresh</span>
           </button>
         </div>
       </div>
@@ -506,10 +509,10 @@ export const AICommandCenterView: React.FC<AICommandCenterViewProps> = ({
       {/* Feedback Banner */}
       {feedback && (
         <div
-          className={`flex items-center justify-between px-4 py-2.5 rounded-lg border text-xs ${
+          className={`flex items-center justify-between px-4 py-3 rounded-xl border text-xs ${
             feedback.kind === 'ok'
-              ? 'border-emerald-300 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-800 dark:text-emerald-200'
-              : 'border-red-300 dark:border-red-800 bg-red-50 dark:bg-red-950/30 text-red-800 dark:text-red-200'
+              ? 'border-[#15966C]/35 dark:border-[#35D6A0]/35 bg-[#15966C]/10 dark:bg-[#35D6A0]/10 text-[#117A57] dark:text-[#35D6A0]'
+              : 'border-[#E5465D]/40 dark:border-[#FF5C70]/40 bg-[#E5465D]/10 dark:bg-[#FF5C70]/10 text-[#C42B42] dark:text-[#FF8A98]'
           }`}
         >
           <span>{feedback.text}</span>
@@ -519,8 +522,8 @@ export const AICommandCenterView: React.FC<AICommandCenterViewProps> = ({
         </div>
       )}
 
-      {/* KPI Strip — Flat 1px Borders, Tabular Figures */}
-      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
+      {/* KPI Strip — Unified Midnight Command Metric Cards */}
+      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3.5">
         {[
           { label: 'Registered Agents', value: String(agents.length), sub: 'Read-only allowlists' },
           { label: 'Sessions', value: String(sessions.length), sub: `${analytics?.completed_sessions ?? 0} completed` },
@@ -529,21 +532,18 @@ export const AICommandCenterView: React.FC<AICommandCenterViewProps> = ({
           { label: 'Grounded Evidence', value: String(evidenceList.length), sub: 'Classified claims' },
           { label: 'Active Triggers', value: String(activeTriggersCount), sub: `${simulations.length} simulation(s)` },
         ].map((kpi) => (
-          <div
-            key={kpi.label}
-            className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 px-3.5 py-3"
-          >
-            <div className="text-[11px] font-medium uppercase tracking-wider text-slate-500">{kpi.label}</div>
-            <div className="text-xl font-semibold font-mono tabular-nums text-slate-900 dark:text-white mt-1">
+          <div key={kpi.label} className="rf-card px-4 py-3.5">
+            <div className="text-[11.5px] font-medium text-[var(--rf-text-muted)] truncate">{kpi.label}</div>
+            <div className="text-2xl font-bold tabular-nums text-[var(--rf-text-primary)] mt-1.5 leading-none">
               {kpi.value}
             </div>
-            <div className="text-[11px] text-slate-500 mt-0.5 truncate">{kpi.sub}</div>
+            <div className="text-[11px] text-[var(--rf-text-muted)] mt-1.5 truncate">{kpi.sub}</div>
           </div>
         ))}
       </div>
 
       {/* Section Tabs */}
-      <div className="flex flex-wrap gap-1.5 border-b border-slate-200 dark:border-slate-800 pb-2 text-xs">
+      <div className="flex flex-wrap gap-1.5 border-b border-[var(--rf-border-default)] pb-2.5 text-xs">
         {(
           [
             ['command', 'Command & Agents', Cpu],
@@ -558,10 +558,10 @@ export const AICommandCenterView: React.FC<AICommandCenterViewProps> = ({
             key={id}
             type="button"
             onClick={() => setTab(id)}
-            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border font-medium whitespace-nowrap ${
+            className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-[10px] border font-medium whitespace-nowrap transition-colors ${
               tab === id
-                ? 'border-cyan-500 bg-cyan-500/10 text-cyan-700 dark:text-cyan-300'
-                : 'border-transparent text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800/60'
+                ? 'border-[#5869E8]/50 dark:border-[#6D7CFF]/55 bg-[#5869E8]/10 dark:bg-[#6D7CFF]/16 text-[#5869E8] dark:text-white'
+                : 'border-transparent text-[var(--rf-text-muted)] hover:bg-[var(--rf-surface-hover)] hover:text-[var(--rf-text-primary)]'
             }`}
           >
             <Icon className="w-3.5 h-3.5" />
@@ -578,16 +578,16 @@ export const AICommandCenterView: React.FC<AICommandCenterViewProps> = ({
           {/* Start Coordination Bar */}
           <form
             onSubmit={handleStartCoordination}
-            className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-4 grid md:grid-cols-12 gap-3 items-end"
+            className="rf-card p-5 grid md:grid-cols-12 gap-3.5 items-end"
           >
             <div className="md:col-span-4">
-              <label className="block text-[11px] font-medium uppercase tracking-wider text-slate-500 mb-1">
+              <label className="block text-xs font-medium text-[var(--rf-text-secondary)] mb-1.5">
                 Target Incident
               </label>
               <select
                 value={launchIncidentId}
                 onChange={(e) => setLaunchIncidentId(e.target.value)}
-                className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs text-slate-900 dark:text-white"
+                className="rf-input w-full text-xs"
               >
                 <option value="">System-Wide Active Picture</option>
                 {incidents.map((inc) => (
@@ -598,7 +598,7 @@ export const AICommandCenterView: React.FC<AICommandCenterViewProps> = ({
               </select>
             </div>
             <div className="md:col-span-6">
-              <label className="block text-[11px] font-medium uppercase tracking-wider text-slate-500 mb-1">
+              <label className="block text-xs font-medium text-[var(--rf-text-secondary)] mb-1.5">
                 Coordination Objective (Optional)
               </label>
               <input
@@ -606,17 +606,17 @@ export const AICommandCenterView: React.FC<AICommandCenterViewProps> = ({
                 value={launchObjective}
                 onChange={(e) => setLaunchObjective(e.target.value)}
                 placeholder="e.g., Coordinate relief allocation, route risk audit, and priority staging for coastal flood"
-                className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs text-slate-900 dark:text-white"
+                className="rf-input w-full text-xs"
               />
             </div>
             <div className="md:col-span-2">
               <button
                 type="submit"
                 disabled={busy}
-                className="w-full inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white text-xs font-medium disabled:opacity-60 whitespace-nowrap"
+                className="rf-btn-primary w-full min-h-[42px] text-xs"
               >
                 <Play className="w-3.5 h-3.5" />
-                {busy ? 'Running...' : 'Start Session'}
+                <span>{busy ? 'Running...' : 'Start Session'}</span>
               </button>
             </div>
           </form>
@@ -1093,7 +1093,7 @@ export const AICommandCenterView: React.FC<AICommandCenterViewProps> = ({
                             type="button"
                             disabled={busy}
                             onClick={() => handlePlanDecision(appr.plan_id, 'execute')}
-                            className="px-3.5 py-1.5 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white font-semibold"
+                            className="px-3.5 py-1.5 rounded-lg bg-[#5869E8] hover:bg-[#4758D6] dark:bg-[#6D7CFF] dark:hover:bg-[#8190FF] text-white font-semibold"
                           >
                             Revalidate &amp; Execute Approved Actions
                           </button>
@@ -1293,7 +1293,7 @@ export const AICommandCenterView: React.FC<AICommandCenterViewProps> = ({
               <button
                 type="submit"
                 disabled={busy}
-                className="w-full px-4 py-2 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white font-medium whitespace-nowrap"
+                className="w-full px-4 py-2 rounded-lg bg-[#5869E8] hover:bg-[#4758D6] dark:bg-[#6D7CFF] dark:hover:bg-[#8190FF] text-white font-medium whitespace-nowrap"
               >
                 Run Simulation
               </button>

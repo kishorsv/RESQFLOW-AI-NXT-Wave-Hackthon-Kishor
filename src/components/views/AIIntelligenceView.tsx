@@ -291,7 +291,7 @@ export const AIIntelligenceView: React.FC<AIIntelligenceViewProps> = ({ mode, in
               onClick={() => setSubTab(id)}
               className={`px-3 py-1.5 rounded-lg border font-medium ${
                 subTab === id
-                  ? 'border-cyan-500 bg-cyan-500/10 text-cyan-700 dark:text-cyan-300'
+                  ? 'border-[#5869E8]/50 dark:border-[#6D7CFF]/55 bg-[#5869E8]/10 dark:bg-[#6D7CFF]/16 text-[#5869E8] dark:text-[#A5B0FF]'
                   : 'border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-400'
               }`}
             >
@@ -411,7 +411,7 @@ export const AIIntelligenceView: React.FC<AIIntelligenceViewProps> = ({ mode, in
             <button
               type="submit"
               disabled={chatLoading}
-              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white text-sm font-medium disabled:opacity-60"
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#5869E8] hover:bg-[#4758D6] dark:bg-[#6D7CFF] dark:hover:bg-[#8190FF] text-white text-sm font-medium disabled:opacity-60"
             >
               <Send className="w-4 h-4" />
               Send
@@ -446,7 +446,7 @@ export const AIIntelligenceView: React.FC<AIIntelligenceViewProps> = ({ mode, in
               <button
                 type="button"
                 onClick={startLiveVoice}
-                className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white text-xs font-medium"
+                className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-[#5869E8] hover:bg-[#4758D6] dark:bg-[#6D7CFF] dark:hover:bg-[#8190FF] text-white text-xs font-medium"
               >
                 <Mic className="w-4 h-4" />
                 Open Live Voice Channel
@@ -558,7 +558,7 @@ export const AIIntelligenceView: React.FC<AIIntelligenceViewProps> = ({ mode, in
             type="button"
             disabled={ttsLoading}
             onClick={generateBroadcastTts}
-            className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white text-xs font-medium disabled:opacity-60"
+            className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-[#5869E8] hover:bg-[#4758D6] dark:bg-[#6D7CFF] dark:hover:bg-[#8190FF] text-white text-xs font-medium disabled:opacity-60"
           >
             <Volume2 className="w-4 h-4" />
             {ttsLoading ? 'Synthesizing WAV Audio...' : 'Generate Emergency Voice Broadcast'}

@@ -171,7 +171,7 @@ export const WorkspaceHubView: React.FC<WorkspaceHubViewProps> = ({
           <button
             type="button"
             onClick={onSignInGoogle}
-            className="px-4 py-2 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white text-xs font-medium"
+            className="px-4 py-2 rounded-lg bg-[#5869E8] hover:bg-[#4758D6] dark:bg-[#6D7CFF] dark:hover:bg-[#8190FF] text-white text-xs font-medium"
           >
             Authorize Google Workspace via Google Sign-In
           </button>
@@ -193,7 +193,7 @@ export const WorkspaceHubView: React.FC<WorkspaceHubViewProps> = ({
               }}
               className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border font-medium ${
                 service === t.id
-                  ? 'border-cyan-500 bg-cyan-500/10 text-cyan-700 dark:text-cyan-300'
+                  ? 'border-[#5869E8]/50 dark:border-[#6D7CFF]/55 bg-[#5869E8]/10 dark:bg-[#6D7CFF]/16 text-[#5869E8] dark:text-[#A5B0FF]'
                   : 'border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-400'
               }`}
             >
@@ -256,7 +256,7 @@ export const WorkspaceHubView: React.FC<WorkspaceHubViewProps> = ({
                     }
                   )
                 }
-                className="px-3.5 py-2 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white font-medium"
+                className="px-3.5 py-2 rounded-lg bg-[#5869E8] hover:bg-[#4758D6] dark:bg-[#6D7CFF] dark:hover:bg-[#8190FF] text-white font-medium"
               >
                 Export Current SITREP to Drive
               </button>
@@ -309,7 +309,7 @@ export const WorkspaceHubView: React.FC<WorkspaceHubViewProps> = ({
                   }
                 )
               }
-              className="px-4 py-2 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white font-medium"
+              className="px-4 py-2 rounded-lg bg-[#5869E8] hover:bg-[#4758D6] dark:bg-[#6D7CFF] dark:hover:bg-[#8190FF] text-white font-medium"
             >
               Export Incidents to New Google Sheet
             </button>
@@ -358,7 +358,7 @@ export const WorkspaceHubView: React.FC<WorkspaceHubViewProps> = ({
                     }
                   )
                 }
-                className="w-fit px-4 py-2 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white font-medium disabled:opacity-60"
+                className="w-fit px-4 py-2 rounded-lg bg-[#5869E8] hover:bg-[#4758D6] dark:bg-[#6D7CFF] dark:hover:bg-[#8190FF] text-white font-medium disabled:opacity-60"
               >
                 Send Briefing via Gmail
               </button>
@@ -407,7 +407,7 @@ export const WorkspaceHubView: React.FC<WorkspaceHubViewProps> = ({
                     }
                   )
                 }
-                className="px-4 py-2 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white font-medium"
+                className="px-4 py-2 rounded-lg bg-[#5869E8] hover:bg-[#4758D6] dark:bg-[#6D7CFF] dark:hover:bg-[#8190FF] text-white font-medium"
               >
                 Schedule Briefing + Meet
               </button>
@@ -436,7 +436,7 @@ export const WorkspaceHubView: React.FC<WorkspaceHubViewProps> = ({
                 }
               )
             }
-            className="px-4 py-2 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white font-medium"
+            className="px-4 py-2 rounded-lg bg-[#5869E8] hover:bg-[#4758D6] dark:bg-[#6D7CFF] dark:hover:bg-[#8190FF] text-white font-medium"
           >
             Create Live SITREP in Google Docs
           </button>
@@ -457,7 +457,7 @@ export const WorkspaceHubView: React.FC<WorkspaceHubViewProps> = ({
                 }
               )
             }
-            className="px-4 py-2 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white font-medium"
+            className="px-4 py-2 rounded-lg bg-[#5869E8] hover:bg-[#4758D6] dark:bg-[#6D7CFF] dark:hover:bg-[#8190FF] text-white font-medium"
           >
             Generate Command Briefing Deck (Slides)
           </button>
@@ -493,7 +493,7 @@ export const WorkspaceHubView: React.FC<WorkspaceHubViewProps> = ({
                     }
                   )
                 }
-                className="px-4 py-2 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white font-medium"
+                className="px-4 py-2 rounded-lg bg-[#5869E8] hover:bg-[#4758D6] dark:bg-[#6D7CFF] dark:hover:bg-[#8190FF] text-white font-medium"
               >
                 Add Google Task
               </button>
@@ -549,7 +549,7 @@ export const WorkspaceHubView: React.FC<WorkspaceHubViewProps> = ({
                     }
                   )
                 }
-                className="px-4 py-2 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white font-medium disabled:opacity-60"
+                className="px-4 py-2 rounded-lg bg-[#5869E8] hover:bg-[#4758D6] dark:bg-[#6D7CFF] dark:hover:bg-[#8190FF] text-white font-medium disabled:opacity-60"
               >
                 Post to Chat
               </button>
@@ -572,7 +572,7 @@ export const WorkspaceHubView: React.FC<WorkspaceHubViewProps> = ({
                 }
               )
             }
-            className="px-4 py-2 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white font-medium"
+            className="px-4 py-2 rounded-lg bg-[#5869E8] hover:bg-[#4758D6] dark:bg-[#6D7CFF] dark:hover:bg-[#8190FF] text-white font-medium"
           >
             Create Field Relief Intake Form
           </button>
@@ -593,7 +593,7 @@ export const WorkspaceHubView: React.FC<WorkspaceHubViewProps> = ({
                 }
               )
             }
-            className="px-4 py-2 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white font-medium"
+            className="px-4 py-2 rounded-lg bg-[#5869E8] hover:bg-[#4758D6] dark:bg-[#6D7CFF] dark:hover:bg-[#8190FF] text-white font-medium"
           >
             Create Instant Google Meet War Room
           </button>
@@ -654,7 +654,7 @@ export const WorkspaceHubView: React.FC<WorkspaceHubViewProps> = ({
                       setNoteContent('');
                       setStatusMsg({ type: 'ok', text: 'Field note synced to Firestore.' });
                     }}
-                    className="w-fit px-4 py-2 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white font-medium disabled:opacity-60"
+                    className="w-fit px-4 py-2 rounded-lg bg-[#5869E8] hover:bg-[#4758D6] dark:bg-[#6D7CFF] dark:hover:bg-[#8190FF] text-white font-medium disabled:opacity-60"
                   >
                     Save Field Note to Firestore
                   </button>

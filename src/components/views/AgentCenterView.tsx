@@ -221,7 +221,7 @@ export const AgentCenterView: React.FC<AgentCenterViewProps> = ({ mode, tasks, o
               onClick={() => setSubTab(id)}
               className={`px-3 py-1.5 rounded-lg border font-medium ${
                 subTab === id
-                  ? 'border-cyan-500 bg-cyan-500/10 text-cyan-700 dark:text-cyan-300'
+                  ? 'border-[#5869E8]/50 dark:border-[#6D7CFF]/55 bg-[#5869E8]/10 dark:bg-[#6D7CFF]/16 text-[#5869E8] dark:text-[#A5B0FF]'
                   : 'border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-400'
               }`}
             >
@@ -275,7 +275,7 @@ export const AgentCenterView: React.FC<AgentCenterViewProps> = ({ mode, tasks, o
                 type="button"
                 disabled={agentBusy}
                 onClick={executeAgent}
-                className="w-full inline-flex items-center justify-center gap-2 px-4 py-2 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white text-xs font-medium disabled:opacity-60"
+                className="w-full inline-flex items-center justify-center gap-2 px-4 py-2 rounded-lg bg-[#5869E8] hover:bg-[#4758D6] dark:bg-[#6D7CFF] dark:hover:bg-[#8190FF] text-white text-xs font-medium disabled:opacity-60"
               >
                 <Play className="w-3.5 h-3.5" />
                 {agentBusy ? 'Running Structured Agent...' : 'Run Agent'}
@@ -450,7 +450,7 @@ export const AgentCenterView: React.FC<AgentCenterViewProps> = ({ mode, tasks, o
               type="button"
               disabled={imgBusy}
               onClick={generateImage}
-              className="px-4 py-2 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white font-medium disabled:opacity-60"
+              className="px-4 py-2 rounded-lg bg-[#5869E8] hover:bg-[#4758D6] dark:bg-[#6D7CFF] dark:hover:bg-[#8190FF] text-white font-medium disabled:opacity-60"
             >
               {imgBusy ? 'Rendering Visual...' : editSource ? 'Edit Image' : 'Generate Image'}
             </button>
@@ -501,7 +501,7 @@ export const AgentCenterView: React.FC<AgentCenterViewProps> = ({ mode, tasks, o
               type="button"
               disabled={vidBusy}
               onClick={generateVideo}
-              className="px-4 py-2 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white font-medium disabled:opacity-60"
+              className="px-4 py-2 rounded-lg bg-[#5869E8] hover:bg-[#4758D6] dark:bg-[#6D7CFF] dark:hover:bg-[#8190FF] text-white font-medium disabled:opacity-60"
             >
               {vidBusy ? 'Generating Video via Omni Interactions API...' : 'Generate Video'}
             </button>
@@ -538,7 +538,7 @@ export const AgentCenterView: React.FC<AgentCenterViewProps> = ({ mode, tasks, o
             type="button"
             disabled={musicBusy}
             onClick={generateAudioTrack}
-            className="px-4 py-2 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white text-xs font-medium disabled:opacity-60"
+            className="px-4 py-2 rounded-lg bg-[#5869E8] hover:bg-[#4758D6] dark:bg-[#6D7CFF] dark:hover:bg-[#8190FF] text-white text-xs font-medium disabled:opacity-60"
           >
             {musicBusy ? 'Composing Audio Track...' : 'Generate Audio Track'}
           </button>

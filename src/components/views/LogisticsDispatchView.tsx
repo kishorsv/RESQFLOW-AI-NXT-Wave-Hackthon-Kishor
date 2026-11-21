@@ -569,7 +569,7 @@ export const LogisticsDispatchView: React.FC<LogisticsDispatchViewProps> = ({
               onClick={() => setTab(id)}
               className={`px-3 py-1.5 rounded-lg border font-medium transition-colors tabular-nums ${
                 tab === id
-                  ? 'border-cyan-500 bg-cyan-500/10 text-cyan-700 dark:text-cyan-300'
+                  ? 'border-[#5869E8]/50 dark:border-[#6D7CFF]/55 bg-[#5869E8]/10 dark:bg-[#6D7CFF]/16 text-[#5869E8] dark:text-[#A5B0FF]'
                   : 'border-slate-200 dark:border-slate-800 text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
               }`}
             >
@@ -650,7 +650,7 @@ export const LogisticsDispatchView: React.FC<LogisticsDispatchViewProps> = ({
             <button
               type="button"
               onClick={() => setTab('planner')}
-              className="ml-auto inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white font-medium"
+              className="ml-auto inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#5869E8] hover:bg-[#4758D6] dark:bg-[#6D7CFF] dark:hover:bg-[#8190FF] text-white font-medium"
             >
               <Plus className="w-3.5 h-3.5" />
               New Dispatch Plan
@@ -698,7 +698,7 @@ export const LogisticsDispatchView: React.FC<LogisticsDispatchViewProps> = ({
                                 ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
                                 : isTerminal
                                 ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
-                                : 'bg-cyan-500/15 text-cyan-700 dark:text-cyan-300'
+                                : 'bg-[#5869E8]/12 dark:bg-[#6D7CFF]/16 text-[#5869E8] dark:text-[#A5B0FF]'
                             }`}
                           >
                             {d.status}
@@ -769,7 +769,7 @@ export const LogisticsDispatchView: React.FC<LogisticsDispatchViewProps> = ({
                             type="button"
                             disabled={busy}
                             onClick={() => invokeDispatchAction(d.id, 'load')}
-                            className="px-3 py-1.5 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white text-xs font-medium"
+                            className="px-3 py-1.5 rounded-lg bg-[#5869E8] hover:bg-[#4758D6] dark:bg-[#6D7CFF] dark:hover:bg-[#8190FF] text-white text-xs font-medium"
                           >
                             Start Loading
                           </button>
@@ -779,7 +779,7 @@ export const LogisticsDispatchView: React.FC<LogisticsDispatchViewProps> = ({
                             type="button"
                             disabled={busy}
                             onClick={() => invokeDispatchAction(d.id, 'depart')}
-                            className="px-3 py-1.5 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white text-xs font-medium"
+                            className="px-3 py-1.5 rounded-lg bg-[#5869E8] hover:bg-[#4758D6] dark:bg-[#6D7CFF] dark:hover:bg-[#8190FF] text-white text-xs font-medium"
                           >
                             Depart Depot
                           </button>
@@ -1006,7 +1006,7 @@ export const LogisticsDispatchView: React.FC<LogisticsDispatchViewProps> = ({
               type="button"
               onClick={generatePlan}
               disabled={busy || !planReqId}
-              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white text-xs font-medium disabled:opacity-50"
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#5869E8] hover:bg-[#4758D6] dark:bg-[#6D7CFF] dark:hover:bg-[#8190FF] text-white text-xs font-medium disabled:opacity-50"
             >
               <Navigation className="w-3.5 h-3.5" />
               {busy ? 'Evaluating Logistics...' : 'Evaluate Dispatch Plan'}
@@ -1134,7 +1134,7 @@ export const LogisticsDispatchView: React.FC<LogisticsDispatchViewProps> = ({
                 type="button"
                 onClick={runRouteOptimization}
                 disabled={busy}
-                className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white font-medium disabled:opacity-50"
+                className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-lg bg-[#5869E8] hover:bg-[#4758D6] dark:bg-[#6D7CFF] dark:hover:bg-[#8190FF] text-white font-medium disabled:opacity-50"
               >
                 <RouteIcon className="w-3.5 h-3.5" />
                 {busy ? 'Calculating...' : 'Optimize & Check Risk'}
@@ -1395,7 +1395,7 @@ export const LogisticsDispatchView: React.FC<LogisticsDispatchViewProps> = ({
             <button
               type="submit"
               disabled={busy || warehouses.length === 0}
-              className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white font-medium disabled:opacity-50"
+              className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-lg bg-[#5869E8] hover:bg-[#4758D6] dark:bg-[#6D7CFF] dark:hover:bg-[#8190FF] text-white font-medium disabled:opacity-50"
             >
               <Plus className="w-3.5 h-3.5" /> Register Vehicle
             </button>
@@ -1427,7 +1427,7 @@ export const LogisticsDispatchView: React.FC<LogisticsDispatchViewProps> = ({
                             ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
                             : v.status === 'maintenance' || v.status === 'unavailable'
                             ? 'bg-red-500/15 text-red-600 dark:text-red-400'
-                            : 'bg-cyan-500/15 text-cyan-700 dark:text-cyan-300'
+                            : 'bg-[#5869E8]/12 dark:bg-[#6D7CFF]/16 text-[#5869E8] dark:text-[#A5B0FF]'
                         }`}
                       >
                         {v.status}
@@ -1516,7 +1516,7 @@ export const LogisticsDispatchView: React.FC<LogisticsDispatchViewProps> = ({
             <button
               type="submit"
               disabled={busy}
-              className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white font-medium"
+              className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-lg bg-[#5869E8] hover:bg-[#4758D6] dark:bg-[#6D7CFF] dark:hover:bg-[#8190FF] text-white font-medium"
             >
               <UserCheck className="w-3.5 h-3.5" /> Register Driver
             </button>

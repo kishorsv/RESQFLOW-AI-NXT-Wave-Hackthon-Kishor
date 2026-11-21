@@ -151,7 +151,7 @@ export const NotificationsView: React.FC<{
               onClick={() => setSevFilter(s)}
               className={`px-3 py-1.5 rounded-lg border capitalize font-medium ${
                 sevFilter === s
-                  ? 'border-cyan-500 bg-cyan-500/10 text-cyan-700 dark:text-cyan-300'
+                  ? 'border-[#5869E8]/50 dark:border-[#6D7CFF]/55 bg-[#5869E8]/10 dark:bg-[#6D7CFF]/16 text-[#5869E8] dark:text-[#A5B0FF]'
                   : 'border-slate-200 dark:border-slate-800 text-slate-500'
               }`}
             >
@@ -244,7 +244,7 @@ export const NotificationsView: React.FC<{
                   type="button"
                   disabled={busyAlertId === a.id}
                   onClick={() => acknowledgeAlert(a.id)}
-                  className="px-3 py-1.5 rounded-lg border border-cyan-500/60 bg-cyan-500/10 text-cyan-700 dark:text-cyan-300 text-xs font-medium hover:bg-cyan-500/20"
+                  className="px-3 py-1.5 rounded-lg border border-[#5869E8]/50 dark:border-[#6D7CFF]/55 bg-[#5869E8]/10 dark:bg-[#6D7CFF]/16 text-[#5869E8] dark:text-[#A5B0FF] text-xs font-medium hover:bg-cyan-500/20"
                 >
                   Acknowledge
                 </button>

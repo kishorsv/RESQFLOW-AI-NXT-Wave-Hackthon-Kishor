@@ -317,10 +317,10 @@ export const EmergencyMapView: React.FC<EmergencyMapViewProps> = ({
               key={key}
               type="button"
               onClick={() => setLayers((prev) => ({ ...prev, [key]: !prev[key] }))}
-              className={`px-2.5 py-1.5 rounded-lg border font-medium transition-colors tabular-nums ${
+              className={`px-3 py-1.5 rounded-[10px] border text-xs font-medium transition-colors tabular-nums whitespace-nowrap ${
                 layers[key]
-                  ? 'border-cyan-500/60 bg-cyan-500/10 text-cyan-700 dark:text-cyan-300'
-                  : 'border-slate-200 dark:border-slate-800 text-slate-500'
+                  ? 'border-[#5869E8]/50 dark:border-[#6D7CFF]/55 bg-[#5869E8]/10 dark:bg-[#6D7CFF]/16 text-[#5869E8] dark:text-[#A5B0FF]'
+                  : 'border-[var(--rf-border-default)] bg-[var(--rf-surface-elevated)] text-[var(--rf-text-muted)] hover:text-[var(--rf-text-primary)]'
               }`}
             >
               {label} ({count})
@@ -330,9 +330,9 @@ export const EmergencyMapView: React.FC<EmergencyMapViewProps> = ({
       </div>
 
       {/* Phase 3 Geospatial Filter Bar */}
-      <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/80 p-3 flex flex-wrap items-center gap-2.5 text-xs">
-        <div className="flex items-center gap-1.5 text-slate-500 font-medium mr-1">
-          <Filter className="w-3.5 h-3.5 text-cyan-500" />
+      <div className="rf-card p-3.5 flex flex-wrap items-center gap-2.5 text-xs">
+        <div className="flex items-center gap-1.5 text-[var(--rf-text-muted)] font-medium mr-1">
+          <Filter className="w-3.5 h-3.5 text-[#5869E8] dark:text-[#35C8F5]" />
           Incident Filters:
         </div>
         <select
@@ -450,9 +450,9 @@ export const EmergencyMapView: React.FC<EmergencyMapViewProps> = ({
         )}
       </div>
 
-      <div className="grid lg:grid-cols-4 gap-4">
+      <div className="grid lg:grid-cols-4 gap-5">
         {/* Main Map Canvas */}
-        <div className="lg:col-span-3 rounded-xl border border-slate-200 dark:border-slate-800 overflow-hidden bg-slate-900 min-h-[540px] relative">
+        <div className="lg:col-span-3 rounded-2xl border border-[var(--rf-border-strong)] overflow-hidden bg-[#080D18] min-h-[560px] relative shadow-[var(--rf-shadow-card)]">
           {canRenderGoogleMap ? (
             <APIProvider apiKey={GOOGLE_MAPS_API_KEY}>
               <GoogleMap

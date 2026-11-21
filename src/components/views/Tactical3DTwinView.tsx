@@ -157,7 +157,7 @@ export const Tactical3DTwinView: React.FC<Tactical3DTwinViewProps> = ({
                 <button
                   type="button"
                   onClick={onOpenIncidents}
-                  className="w-full py-1.5 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white text-xs font-medium"
+                  className="w-full py-1.5 rounded-lg bg-[#5869E8] hover:bg-[#4758D6] dark:bg-[#6D7CFF] dark:hover:bg-[#8190FF] text-white text-xs font-medium"
                 >
                   Open Incident Command Workspace
                 </button>

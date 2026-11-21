@@ -259,7 +259,7 @@ export const AllocationView: React.FC<AllocationViewProps> = ({
       case 'HIGH':
         return 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/30';
       default:
-        return 'bg-cyan-500/15 text-cyan-700 dark:text-cyan-300 border-cyan-500/30';
+        return 'bg-[#5869E8]/12 dark:bg-[#6D7CFF]/16 text-[#5869E8] dark:text-[#A5B0FF] border-cyan-500/30';
     }
   };
 
@@ -301,7 +301,7 @@ export const AllocationView: React.FC<AllocationViewProps> = ({
             type="button"
             onClick={runOptimize}
             disabled={busyId === 'optimize' || requests.length === 0}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white text-xs font-medium disabled:opacity-50"
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#5869E8] hover:bg-[#4758D6] dark:bg-[#6D7CFF] dark:hover:bg-[#8190FF] text-white text-xs font-medium disabled:opacity-50"
           >
             <Sparkles className="w-3.5 h-3.5" />
             {busyId === 'optimize' ? 'Optimizing...' : 'Optimize Allocation'}
@@ -621,7 +621,7 @@ export const AllocationView: React.FC<AllocationViewProps> = ({
                         type="button"
                         onClick={() => handleAction(alloc.id, 'reserve')}
                         disabled={busyId !== null}
-                        className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white text-xs font-medium disabled:opacity-50"
+                        className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[#5869E8] hover:bg-[#4758D6] dark:bg-[#6D7CFF] dark:hover:bg-[#8190FF] text-white text-xs font-medium disabled:opacity-50"
                       >
                         <Lock className="w-3.5 h-3.5" />
                         Atomically Reserve Stock
@@ -703,7 +703,7 @@ export const AllocationView: React.FC<AllocationViewProps> = ({
               type="button"
               onClick={() => runAiLogisticsAssist()}
               disabled={aiBusy}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white text-xs font-medium disabled:opacity-50"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#5869E8] hover:bg-[#4758D6] dark:bg-[#6D7CFF] dark:hover:bg-[#8190FF] text-white text-xs font-medium disabled:opacity-50"
             >
               <Send className="w-3.5 h-3.5" />
               {aiBusy ? 'Analyzing...' : 'Consult AI'}
@@ -824,7 +824,7 @@ export const AllocationView: React.FC<AllocationViewProps> = ({
                 type="button"
                 onClick={saveAllocationEdit}
                 disabled={busyId !== null}
-                className="px-3.5 py-1.5 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white text-xs font-medium"
+                className="px-3.5 py-1.5 rounded-lg bg-[#5869E8] hover:bg-[#4758D6] dark:bg-[#6D7CFF] dark:hover:bg-[#8190FF] text-white text-xs font-medium"
               >
                 Save Adjustments
               </button>

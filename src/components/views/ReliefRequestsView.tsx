@@ -217,7 +217,7 @@ export const ReliefRequestsView: React.FC<ReliefRequestsViewProps> = ({
         <button
           type="button"
           onClick={() => setShowCreate(true)}
-          className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white text-sm font-medium"
+          className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-[#5869E8] hover:bg-[#4758D6] dark:bg-[#6D7CFF] dark:hover:bg-[#8190FF] text-white text-sm font-medium"
         >
           <Plus className="w-4 h-4" />
           New Relief Request
@@ -348,7 +348,7 @@ export const ReliefRequestsView: React.FC<ReliefRequestsViewProps> = ({
                   type="button"
                   disabled={busy === req.id}
                   onClick={() => handleRecommendAllocation(req.id)}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white text-xs font-medium disabled:opacity-60"
+                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[#5869E8] hover:bg-[#4758D6] dark:bg-[#6D7CFF] dark:hover:bg-[#8190FF] text-white text-xs font-medium disabled:opacity-60"
                 >
                   Generate Allocation Plan
                   <ArrowRight className="w-3.5 h-3.5" />
@@ -589,7 +589,7 @@ export const ReliefRequestsView: React.FC<ReliefRequestsViewProps> = ({
               <button
                 type="submit"
                 disabled={busy === 'create'}
-                className="px-4 py-2 rounded-lg text-xs font-medium bg-cyan-600 hover:bg-cyan-500 text-white"
+                className="px-4 py-2 rounded-lg text-xs font-medium bg-[#5869E8] hover:bg-[#4758D6] dark:bg-[#6D7CFF] dark:hover:bg-[#8190FF] text-white"
               >
                 {busy === 'create' ? 'Submitting...' : 'Submit & Score Request'}
               </button>

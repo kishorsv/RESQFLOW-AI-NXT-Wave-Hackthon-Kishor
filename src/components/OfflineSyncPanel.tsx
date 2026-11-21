@@ -88,21 +88,21 @@ export function OfflineSyncPanel({
       <button
         type="button"
         onClick={() => setDrawerOpen(true)}
-        className={`relative inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-medium transition-colors ${
+        className={`relative inline-flex items-center gap-1.5 px-2.5 h-9 rounded-[10px] border text-xs font-medium transition-colors whitespace-nowrap ${
           isOffline
-            ? 'border-amber-500/60 bg-amber-500/15 text-amber-700 dark:text-amber-300'
+            ? 'border-[#B97716]/50 bg-[#B97716]/12 text-[#925C0E] dark:text-[#FFB547]'
             : failedCount > 0
-            ? 'border-red-500/50 bg-red-500/10 text-red-700 dark:text-red-300'
+            ? 'border-[#E5465D]/50 bg-[#E5465D]/10 text-[#C42B42] dark:text-[#FF8A98]'
             : totalCount > 0
-            ? 'border-cyan-500/50 bg-cyan-500/10 text-cyan-700 dark:text-cyan-300'
-            : 'border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 hover:border-cyan-500'
+            ? 'border-[#5869E8]/50 bg-[#5869E8]/10 text-[#5869E8] dark:text-[#8190FF]'
+            : 'border-[var(--rf-border-default)] bg-[var(--rf-surface-elevated)] text-[var(--rf-text-secondary)] hover:border-[var(--rf-border-active)]'
         }`}
         title="Offline Queue & Sync Manager"
       >
         {isSyncing ? (
-          <RefreshCw className="w-3.5 h-3.5 animate-spin text-cyan-500" />
+          <RefreshCw className="w-3.5 h-3.5 animate-spin text-[#5869E8] dark:text-[#35C8F5]" />
         ) : isOffline ? (
-          <WifiOff className="w-3.5 h-3.5 text-amber-500" />
+          <WifiOff className="w-3.5 h-3.5 text-[#B97716] dark:text-[#FFB547]" />
         ) : (
           <Database className="w-3.5 h-3.5" />
         )}
@@ -118,7 +118,7 @@ export function OfflineSyncPanel({
         {totalCount > 0 && (
           <span
             className={`px-1.5 py-0.2 rounded text-[10px] font-mono font-bold tabular-nums ${
-              failedCount > 0 ? 'bg-red-600 text-white' : 'bg-amber-600 text-white'
+              failedCount > 0 ? 'bg-[#E5465D] text-white' : 'bg-[#B97716] text-white'
             }`}
           >
             {totalCount}
@@ -130,7 +130,7 @@ export function OfflineSyncPanel({
       {(isOffline || totalCount > 0 || lastSyncResult) && (
         <div className="fixed bottom-4 left-4 z-40 flex flex-col gap-2 max-w-sm">
           {isOffline && (
-            <div className="bg-amber-600 text-white text-xs px-3.5 py-2.5 rounded-lg shadow-lg flex items-center justify-between gap-3">
+            <div className="bg-[#B97716] text-white text-xs px-4 py-3 rounded-xl shadow-lg flex items-center justify-between gap-3">
               <div className="flex items-center gap-2">
                 <WifiOff className="w-4 h-4 shrink-0" />
                 <div>
@@ -147,7 +147,7 @@ export function OfflineSyncPanel({
               <button
                 type="button"
                 onClick={() => setDrawerOpen(true)}
-                className="px-2 py-1 rounded bg-white/20 hover:bg-white/30 text-[11px] font-semibold shrink-0"
+                className="px-2.5 py-1 rounded-lg bg-white/20 hover:bg-white/30 text-[11px] font-semibold shrink-0"
               >
                 Inspect
               </button>
@@ -155,7 +155,7 @@ export function OfflineSyncPanel({
           )}
 
           {!isOffline && pendingCount > 0 && (
-            <div className="bg-cyan-700 text-white text-xs px-3.5 py-2 rounded-lg shadow-lg flex items-center justify-between gap-3">
+            <div className="bg-[#5869E8] text-white text-xs px-4 py-3 rounded-xl shadow-lg flex items-center justify-between gap-3">
               <div className="flex items-center gap-2">
                 <RefreshCw className={`w-3.5 h-3.5 ${isSyncing ? 'animate-spin' : ''}`} />
                 <span>
@@ -168,7 +168,7 @@ export function OfflineSyncPanel({
                 type="button"
                 onClick={() => void onSyncNow()}
                 disabled={isSyncing}
-                className="px-2 py-1 rounded bg-white/20 hover:bg-white/30 text-[11px] font-semibold disabled:opacity-50"
+                className="px-2.5 py-1 rounded-lg bg-white/20 hover:bg-white/30 text-[11px] font-semibold disabled:opacity-50"
               >
                 Sync Now
               </button>
@@ -176,12 +176,12 @@ export function OfflineSyncPanel({
           )}
 
           {lastSyncResult && !isOffline && (lastSyncResult.syncedCount > 0 || lastSyncResult.failedCount > 0) && (
-            <div className="bg-slate-900 border border-emerald-500/40 text-slate-100 text-xs px-3.5 py-2.5 rounded-lg shadow-lg flex items-center justify-between gap-3">
+            <div className="bg-[var(--rf-surface-elevated)] border border-[#15966C]/40 dark:border-[#35D6A0]/40 text-[var(--rf-text-primary)] text-xs px-4 py-3 rounded-xl shadow-[var(--rf-shadow-elevated)] flex items-center justify-between gap-3">
               <div className="flex items-center gap-2">
                 {lastSyncResult.failedCount > 0 ? (
-                  <AlertCircle className="w-4 h-4 text-amber-400 shrink-0" />
+                  <AlertCircle className="w-4 h-4 text-[#FFB547] shrink-0" />
                 ) : (
-                  <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                  <CheckCircle2 className="w-4 h-4 text-[#15966C] dark:text-[#35D6A0] shrink-0" />
                 )}
                 <span>
                   Synced <strong>{lastSyncResult.syncedCount}</strong> offline action(s)
@@ -191,7 +191,7 @@ export function OfflineSyncPanel({
               <button
                 type="button"
                 onClick={onClearLastResult}
-                className="text-slate-400 hover:text-white"
+                className="text-[var(--rf-text-muted)] hover:text-[var(--rf-text-primary)]"
               >
                 <X className="w-3.5 h-3.5" />
               </button>
@@ -203,27 +203,27 @@ export function OfflineSyncPanel({
       {/* Offline Action Queue Slide-Over Drawer */}
       {drawerOpen && (
         <div
-          className="fixed inset-0 z-50 flex justify-end bg-slate-950/60"
+          className="fixed inset-0 z-50 flex justify-end bg-[#080D18]/70 backdrop-blur-[2px]"
           onClick={() => setDrawerOpen(false)}
         >
           <div
-            className="w-full max-w-md bg-white dark:bg-slate-900 border-l border-slate-200 dark:border-slate-800 h-full flex flex-col shadow-2xl"
+            className="w-full max-w-md bg-[var(--rf-surface-elevated)] border-l border-[var(--rf-border-strong)] h-full flex flex-col shadow-2xl"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+            <div className="px-6 py-4 border-b border-[var(--rf-border-default)] flex items-center justify-between">
               <div>
-                <h2 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
-                  <Database className="w-4 h-4 text-cyan-500" />
+                <h2 className="text-sm font-bold text-[var(--rf-text-primary)] flex items-center gap-2">
+                  <Database className="w-4 h-4 text-[#5869E8] dark:text-[#35C8F5]" />
                   Persistent Offline Sync Queue
                 </h2>
-                <p className="text-[11px] font-mono text-slate-500">
+                <p className="text-[11px] font-mono text-[var(--rf-text-muted)]">
                   IndexedDB + Service Worker Background Sync
                 </p>
               </div>
               <button
                 type="button"
                 onClick={() => setDrawerOpen(false)}
-                className="p-1 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
+                className="p-1.5 rounded-lg text-[var(--rf-text-muted)] hover:text-[var(--rf-text-primary)] hover:bg-[var(--rf-surface-hover)]"
               >
                 <X className="w-4 h-4" />
               </button>

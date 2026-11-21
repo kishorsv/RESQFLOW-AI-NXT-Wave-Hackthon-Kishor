@@ -21,7 +21,7 @@ export function PWAInstallButton() {
       <button
         type="button"
         onClick={handleClick}
-        className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold text-white bg-cyan-600 hover:bg-cyan-500 rounded-lg transition-colors shrink-0"
+        className="rf-btn-primary min-h-[36px] h-9 px-3 text-xs shrink-0"
         title="Install RESQFLOW AI as a standalone offline-ready app"
       >
         <Download className="w-3.5 h-3.5" />
@@ -30,29 +30,31 @@ export function PWAInstallButton() {
 
       {showIOSGuide && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/70 p-4"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-[#080D18]/75 backdrop-blur-xs p-4"
           onClick={() => setShowIOSGuide(false)}
         >
           <div
-            className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl max-w-sm w-full p-5 shadow-2xl space-y-3"
+            className="bg-[var(--rf-surface-elevated)] border border-[var(--rf-border-strong)] rounded-2xl max-w-sm w-full p-6 shadow-[var(--rf-shadow-elevated)] space-y-3.5"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-center justify-between">
-              <h3 className="text-sm font-bold text-slate-900 dark:text-white">Install RESQFLOW AI</h3>
+              <h3 className="text-sm font-bold text-[var(--rf-text-primary)]">Install RESQFLOW AI</h3>
               <button
                 type="button"
                 onClick={() => setShowIOSGuide(false)}
-                className="text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
+                className="text-[var(--rf-text-muted)] hover:text-[var(--rf-text-primary)]"
+                aria-label="Close install guide"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
-            <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+            <p className="text-xs text-[var(--rf-text-secondary)] leading-relaxed">
               Add RESQFLOW AI to your Home Screen for full-screen command access and persistent offline queueing:
             </p>
-            <ol className="space-y-2 text-xs text-slate-700 dark:text-slate-200 list-decimal list-inside">
+            <ol className="space-y-2 text-xs text-[var(--rf-text-primary)] list-decimal list-inside">
               <li className="flex items-center gap-1.5">
-                Tap the <Share className="w-3.5 h-3.5 inline text-cyan-500" /> <strong>Share</strong> button in Safari.
+                Tap the <Share className="w-3.5 h-3.5 inline text-[#5869E8] dark:text-[#35C8F5]" />{' '}
+                <strong>Share</strong> button in Safari.
               </li>
               <li>
                 Scroll down and tap <strong>Add to Home Screen</strong>.

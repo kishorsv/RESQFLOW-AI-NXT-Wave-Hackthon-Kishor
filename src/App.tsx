@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged, type User } from 'firebase/auth';
 import {
   Activity,
@@ -8,11 +8,14 @@ import {
   Bot,
   Box,
   Building2,
+  ChevronLeft,
+  ChevronRight,
   Compass,
   Cpu,
   Flame,
   FolderKanban,
   Gauge,
+  Globe,
   LayoutDashboard,
   LogOut,
   Map as MapIcon,
@@ -20,6 +23,7 @@ import {
   Moon,
   Radio,
   Route as RouteIcon,
+  Search,
   Settings,
   Shield,
   ShieldAlert,
@@ -32,6 +36,8 @@ import {
 import { apiRequest, setApiActor, useOfflineSync, useRealtimeEvents } from './lib/api';
 import { OfflineSyncPanel } from './components/OfflineSyncPanel';
 import { PWAInstallButton } from './components/PWAInstallButton';
+import { BrandMark } from './components/ui/BrandMark';
+import { DashboardSkeleton } from './components/ui/DesignPrimitives';
 import {
   auth,
   signInWithGoogleWorkspace,
@@ -62,6 +68,7 @@ import { AllocationView } from './components/views/AllocationView';
 import { AnalyticsView } from './components/views/AnalyticsView';
 import { EmergencyMapView } from './components/views/EmergencyMapView';
 import { IncidentsView } from './components/views/IncidentsView';
+import { LandingView } from './components/views/LandingView';
 import { LogisticsDispatchView } from './components/views/LogisticsDispatchView';
 import { AdminOrgSettingsView, NotificationsView } from './components/views/NotificationsAdminView';
 import { OverviewView } from './components/views/OverviewView';
@@ -74,41 +81,59 @@ import { WorkspaceHubView } from './components/views/WorkspaceHubView';
 interface NavItem {
   id: string;
   label: string;
-  group: string;
+  group: 'Command' | 'Operations' | 'Intelligence' | 'Management';
   icon: React.FC<{ className?: string }>;
 }
 
 const NAV_ITEMS: NavItem[] = [
-  { id: 'overview', label: 'Command Overview', group: 'Operations', icon: LayoutDashboard },
-  { id: 'map', label: 'Live Emergency Map', group: 'Operations', icon: MapIcon },
-  { id: 'tactical-3d', label: '3D Tactical Twin', group: 'Operations', icon: Compass },
-  { id: 'incidents', label: 'Incidents', group: 'Operations', icon: ShieldAlert },
-  { id: 'risk', label: 'Risk & Weather Intel', group: 'Operations', icon: Gauge },
-  { id: 'relief', label: 'Relief Requests', group: 'Supply Chain', icon: Flame },
-  { id: 'warehouses', label: 'Warehouses', group: 'Supply Chain', icon: WarehouseIcon },
-  { id: 'inventory', label: 'Inventory Ledger', group: 'Supply Chain', icon: Box },
-  { id: 'allocations', label: 'Resource Allocation', group: 'Supply Chain', icon: Sparkles },
-  { id: 'routes', label: 'Route Optimization', group: 'Logistics', icon: RouteIcon },
-  { id: 'vehicles', label: 'Fleet Vehicles', group: 'Logistics', icon: Truck },
-  { id: 'dispatches', label: 'Active Dispatches', group: 'Logistics', icon: Activity },
+  { id: 'overview', label: 'Overview', group: 'Command', icon: LayoutDashboard },
+  { id: 'map', label: 'Live Emergency Map', group: 'Command', icon: MapIcon },
+  { id: 'tactical-3d', label: '3D Tactical Twin', group: 'Command', icon: Compass },
+  { id: 'incidents', label: 'Incidents', group: 'Command', icon: ShieldAlert },
+  { id: 'risk', label: 'Risk & Weather Intel', group: 'Command', icon: Gauge },
+  { id: 'relief', label: 'Relief Requests', group: 'Operations', icon: Flame },
+  { id: 'warehouses', label: 'Warehouses', group: 'Operations', icon: WarehouseIcon },
+  { id: 'inventory', label: 'Inventory Ledger', group: 'Operations', icon: Box },
+  { id: 'allocations', label: 'Resource Allocation', group: 'Operations', icon: Sparkles },
+  { id: 'routes', label: 'Route Optimization', group: 'Operations', icon: RouteIcon },
+  { id: 'vehicles', label: 'Fleet Vehicles', group: 'Operations', icon: Truck },
+  { id: 'dispatches', label: 'Active Dispatches', group: 'Operations', icon: Activity },
   { id: 'ai-command', label: 'AI Command Center', group: 'Intelligence', icon: Shield },
   { id: 'ai-copilot', label: 'AI Copilot & Voice', group: 'Intelligence', icon: Bot },
   { id: 'agents', label: 'Agent & Media Studio', group: 'Intelligence', icon: Cpu },
-  { id: 'workspace', label: 'Google Workspace Hub', group: 'Collaboration', icon: FolderKanban },
-  { id: 'analytics', label: 'Analytics & CSV', group: 'Collaboration', icon: BarChart3 },
-  { id: 'notifications', label: 'Alerts & Notifications', group: 'Governance', icon: Bell },
-  { id: 'organizations', label: 'Organizations', group: 'Governance', icon: Building2 },
-  { id: 'admin', label: 'Admin & Health', group: 'Governance', icon: Shield },
-  { id: 'settings', label: 'System Settings', group: 'Governance', icon: Settings },
+  { id: 'workspace', label: 'Google Workspace Hub', group: 'Management', icon: FolderKanban },
+  { id: 'analytics', label: 'Analytics & CSV', group: 'Management', icon: BarChart3 },
+  { id: 'notifications', label: 'Alerts & Notifications', group: 'Management', icon: Bell },
+  { id: 'organizations', label: 'Organizations', group: 'Management', icon: Building2 },
+  { id: 'admin', label: 'Admin & Health', group: 'Management', icon: Shield },
+  { id: 'settings', label: 'System Settings', group: 'Management', icon: Settings },
 ];
 
 export default function App() {
+  const [showLanding, setShowLanding] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return true;
+    return window.location.hash !== '#command';
+  });
   const [activeView, setActiveView] = useState<string>('overview');
   const [selectedAISessionId, setSelectedAISessionId] = useState<string | null>(null);
   const [mode, setMode] = useState<DataMode>('demo');
-  const [theme, setTheme] = useState<'dark' | 'light'>('dark');
+  const [theme, setTheme] = useState<'dark' | 'light'>(() => {
+    if (typeof window === 'undefined') return 'dark';
+    try {
+      return localStorage.getItem('resqflow_theme') === 'light' ? 'light' : 'dark';
+    } catch {
+      return 'dark';
+    }
+  });
   const [role, setRole] = useState<UserRole>('emergency_commander');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [initialLoading, setInitialLoading] = useState(true);
+
+  // Quick-jump search state
+  const [searchQuery, setSearchQuery] = useState('');
+  const [searchOpen, setSearchOpen] = useState(false);
+  const searchRef = useRef<HTMLDivElement>(null);
 
   // Firebase Auth & Workspace Token State
   const [fbUser, setFbUser] = useState<User | null>(null);
@@ -116,8 +141,8 @@ export default function App() {
   const [authError, setAuthError] = useState<string | null>(null);
 
   // Tier 2 GMP Demo Key Quota Exceeded Banner
-  const [mapsQuotaExceeded, setMapsQuotaExceeded] = useState<boolean>(
-    () => Boolean(window.__gmpQuotaExceeded)
+  const [mapsQuotaExceeded, setMapsQuotaExceeded] = useState<boolean>(() =>
+    Boolean(window.__gmpQuotaExceeded)
   );
 
   // Operational Store Snapshots
@@ -135,7 +160,7 @@ export default function App() {
   const [analytics, setAnalytics] = useState<any>(null);
   const [integrations, setIntegrations] = useState<IntegrationHealth[]>([]);
 
-  // Apply Dark/Light theme class to html root
+  // Apply & persist Dark/Light theme class to html root
   useEffect(() => {
     const root = document.documentElement;
     if (theme === 'dark') {
@@ -143,7 +168,33 @@ export default function App() {
     } else {
       root.classList.remove('dark');
     }
+    try {
+      localStorage.setItem('resqflow_theme', theme);
+    } catch {
+      // ignore storage quota errors
+    }
   }, [theme]);
+
+  // Close search popover on outside click or Escape
+  useEffect(() => {
+    const onDocClick = (e: MouseEvent) => {
+      if (searchRef.current && !searchRef.current.contains(e.target as Node)) {
+        setSearchOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setSearchOpen(false);
+        setMobileMenuOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onDocClick);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onDocClick);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, []);
 
   // Listen for Tier 1 GMP quota events
   useEffect(() => {
@@ -209,10 +260,11 @@ export default function App() {
       setIntegrations(health.integrations);
     } catch (err) {
       console.error('Failed to refresh operational state:', err);
+    } finally {
+      setInitialLoading(false);
     }
   }, [mode]);
 
-  // Targeted Phase 4 slice refresh so stock/warehouse real-time events do not refetch the entire dashboard
   const refreshInventorySlice = useCallback(async () => {
     try {
       const [wh, inv, req, alrt, notif] = await Promise.all([
@@ -233,7 +285,6 @@ export default function App() {
     }
   }, [mode]);
 
-  // Targeted Phase 5 logistics slice refresh for allocation/fleet/route/dispatch/delivery real-time events
   const refreshLogisticsSlice = useCallback(async () => {
     try {
       const [alloc, veh, dsp, req, inv, alrt, notif] = await Promise.all([
@@ -300,37 +351,138 @@ export default function App() {
     }
   };
 
+  const handleEnterCommand = useCallback((targetView?: string) => {
+    if (targetView) {
+      setActiveView(targetView);
+    }
+    setShowLanding(false);
+    if (typeof window !== 'undefined') {
+      window.location.hash = 'command';
+      window.scrollTo({ top: 0 });
+    }
+  }, []);
+
+  const handleReturnLanding = useCallback(() => {
+    setShowLanding(true);
+    if (typeof window !== 'undefined') {
+      window.location.hash = '';
+      window.scrollTo({ top: 0 });
+    }
+  }, []);
+
+  // Quick-jump filtered results (modules + real incidents + real warehouses)
+  const searchResults = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return [];
+    const navMatches = NAV_ITEMS.filter(
+      (n) => n.label.toLowerCase().includes(q) || n.group.toLowerCase().includes(q)
+    )
+      .slice(0, 4)
+      .map((n) => ({
+        id: `nav-${n.id}`,
+        title: n.label,
+        subtitle: `Module · ${n.group}`,
+        targetView: n.id,
+      }));
+    const incMatches = incidents
+      .filter((i) => i.title.toLowerCase().includes(q) || i.region.toLowerCase().includes(q))
+      .slice(0, 3)
+      .map((i) => ({
+        id: `inc-${i.id}`,
+        title: i.title,
+        subtitle: `Incident · ${i.severity} · ${i.region}`,
+        targetView: 'incidents',
+      }));
+    const whMatches = warehouses
+      .filter((w) => w.name.toLowerCase().includes(q) || w.location.toLowerCase().includes(q))
+      .slice(0, 3)
+      .map((w) => ({
+        id: `wh-${w.id}`,
+        title: w.name,
+        subtitle: `Warehouse · ${w.status}`,
+        targetView: 'warehouses',
+      }));
+    return [...navMatches, ...incMatches, ...whMatches].slice(0, 8);
+  }, [searchQuery, incidents, warehouses]);
+
+  if (showLanding) {
+    return (
+      <LandingView
+        theme={theme}
+        onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
+        onEnterApp={handleEnterCommand}
+        mode={mode}
+        connectionState={connectionState}
+        liveCounts={{
+          incidents: incidents.length,
+          warehouses: warehouses.length,
+          requests: requests.length,
+          dispatches: dispatches.length,
+        }}
+      />
+    );
+  }
+
   const activeAlertCount = alerts.filter((a) => a.status !== 'RESOLVED').length;
   const unreadAlerts = Math.max(activeAlertCount, notifications.filter((n) => !n.read).length);
-  const groups = Array.from(new Set(NAV_ITEMS.map((i) => i.group)));
+  const groups: NavItem['group'][] = ['Command', 'Operations', 'Intelligence', 'Management'];
+  const currentNav = NAV_ITEMS.find((n) => n.id === activeView) || NAV_ITEMS[0];
 
-  const renderSidebarContent = () => (
-    <div className="flex flex-col h-full">
-      <div className="px-4 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
-        <div>
-          <div className="text-sm font-bold tracking-tight text-slate-900 dark:text-white flex items-center gap-2">
-            <span className="w-2.5 h-2.5 rounded-sm bg-cyan-500 inline-block" />
-            RESQFLOW AI
-          </div>
-          <div className="text-[10px] font-mono text-slate-500 uppercase tracking-wider">
-            Command &amp; Logistics OS
-          </div>
-        </div>
+  const renderSidebarContent = (compact: boolean) => (
+    <div className="flex flex-col h-full bg-[var(--rf-bg-sidebar)]">
+      {/* Brand Lockup */}
+      <div className="h-[64px] px-4 border-b border-[var(--rf-border-default)] flex items-center justify-between gap-2 shrink-0">
+        <button
+          type="button"
+          onClick={() => {
+            setActiveView('overview');
+            setMobileMenuOpen(false);
+          }}
+          className="flex items-center gap-2.5 min-w-0 text-left"
+          title="RESQFLOW AI Command Overview"
+        >
+          <BrandMark size={28} />
+          {!compact && (
+            <div className="min-w-0">
+              <div className="font-[var(--font-display)] text-[15px] font-bold tracking-tight text-[var(--rf-text-primary)] truncate">
+                RESQFLOW AI
+              </div>
+              <div className="text-[11px] text-[var(--rf-text-muted)] truncate">
+                Midnight Command
+              </div>
+            </div>
+          )}
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setSidebarCollapsed((c) => !c)}
+          className="hidden lg:inline-flex items-center justify-center w-7 h-7 rounded-lg text-[var(--rf-text-muted)] hover:text-[var(--rf-text-primary)] hover:bg-[var(--rf-surface-hover)] transition-colors shrink-0"
+          title={compact ? 'Expand sidebar' : 'Collapse sidebar'}
+          aria-label={compact ? 'Expand sidebar' : 'Collapse sidebar'}
+        >
+          {compact ? <ChevronRight className="w-4 h-4" /> : <ChevronLeft className="w-4 h-4" />}
+        </button>
+
         <button
           type="button"
           onClick={() => setMobileMenuOpen(false)}
-          className="lg:hidden text-slate-400 hover:text-slate-200"
+          className="lg:hidden p-1.5 rounded-lg text-[var(--rf-text-muted)] hover:text-[var(--rf-text-primary)]"
+          aria-label="Close navigation menu"
         >
           <X className="w-5 h-5" />
         </button>
       </div>
 
-      <nav className="flex-1 overflow-y-auto px-3 py-3 space-y-4">
+      {/* Navigation Groups */}
+      <nav aria-label="Command Center Navigation" className="flex-1 overflow-y-auto px-3 py-4 space-y-5">
         {groups.map((grp) => (
           <div key={grp} className="space-y-1">
-            <div className="px-2.5 text-[10px] font-mono uppercase tracking-wider text-slate-400 dark:text-slate-500">
-              {grp}
-            </div>
+            {!compact && (
+              <div className="px-3 pb-1 text-[11px] font-semibold tracking-[0.08em] uppercase text-[var(--rf-text-muted)]">
+                {grp}
+              </div>
+            )}
             {NAV_ITEMS.filter((n) => n.group === grp).map((item) => {
               const Icon = item.icon;
               const isActive = activeView === item.id;
@@ -342,18 +494,31 @@ export default function App() {
                     setActiveView(item.id);
                     setMobileMenuOpen(false);
                   }}
-                  className={`w-full flex items-center justify-between px-2.5 py-2 rounded-lg text-xs font-medium transition-colors ${
+                  title={compact ? item.label : undefined}
+                  className={`relative w-full flex items-center ${
+                    compact ? 'justify-center px-2' : 'justify-between px-3'
+                  } h-[38px] rounded-[10px] text-[13.5px] font-medium transition-all duration-150 ${
                     isActive
-                      ? 'bg-cyan-500/15 text-cyan-700 dark:text-cyan-300 border border-cyan-500/30'
-                      : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800/70 hover:text-slate-900 dark:hover:text-slate-100 border border-transparent'
+                      ? 'bg-[#5869E8]/12 dark:bg-[#6D7CFF]/16 text-[#5869E8] dark:text-white'
+                      : 'text-[var(--rf-text-secondary)] hover:bg-[var(--rf-surface-hover)] hover:text-[var(--rf-text-primary)]'
                   }`}
                 >
-                  <span className="flex items-center gap-2.5 truncate">
-                    <Icon className="w-4 h-4 shrink-0" />
-                    <span className="truncate">{item.label}</span>
+                  {isActive && (
+                    <span
+                      className="absolute left-0 top-2 bottom-2 w-[3px] rounded-r-full bg-[#5869E8] dark:bg-[#6D7CFF]"
+                      aria-hidden="true"
+                    />
+                  )}
+                  <span className="flex items-center gap-2.5 min-w-0">
+                    <Icon
+                      className={`w-4 h-4 shrink-0 ${
+                        isActive ? 'text-[#5869E8] dark:text-[#8190FF]' : 'text-[var(--rf-text-muted)]'
+                      }`}
+                    />
+                    {!compact && <span className="truncate">{item.label}</span>}
                   </span>
-                  {item.id === 'notifications' && unreadAlerts > 0 && (
-                    <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-red-600 text-white tabular-nums">
+                  {!compact && item.id === 'notifications' && unreadAlerts > 0 && (
+                    <span className="font-mono text-[11px] font-semibold text-[#E5465D] dark:text-[#FF5C70] tabular-nums shrink-0">
                       {unreadAlerts}
                     </span>
                   )}
@@ -364,31 +529,57 @@ export default function App() {
         ))}
       </nav>
 
-      <div className="p-3 border-t border-slate-200 dark:border-slate-800 text-[11px] font-mono text-slate-500 space-y-1">
-        <div className="flex items-center justify-between">
-          <span>Role:</span>
-          <span className="text-slate-800 dark:text-slate-200 uppercase truncate max-w-[130px]">
-            {role.replace(/_/g, ' ')}
+      {/* Sidebar Bottom Utility & Operator Identity */}
+      <div className="p-3 border-t border-[var(--rf-border-default)] space-y-2.5 shrink-0">
+        <button
+          type="button"
+          onClick={handleReturnLanding}
+          title="Return to RESQFLOW AI Landing Page"
+          className={`w-full flex items-center ${
+            compact ? 'justify-center px-2' : 'justify-between px-3'
+          } h-9 rounded-[10px] text-xs font-medium text-[var(--rf-text-muted)] hover:text-[var(--rf-text-primary)] hover:bg-[var(--rf-surface-hover)] border border-[var(--rf-border-default)] transition-colors`}
+        >
+          <span className="flex items-center gap-2 truncate">
+            <Globe className="w-3.5 h-3.5 shrink-0 text-[#5869E8] dark:text-[#35C8F5]" />
+            {!compact && <span className="truncate">Platform Showcase</span>}
           </span>
-        </div>
-        <div className="flex items-center justify-between">
-          <span>Workspace OAuth:</span>
-          <span className={hasWorkspaceToken ? 'text-emerald-500' : 'text-slate-400'}>
-            {hasWorkspaceToken ? 'ACTIVE' : 'SIGN IN'}
-          </span>
-        </div>
+          {!compact && <ChevronRight className="w-3.5 h-3.5 shrink-0" />}
+        </button>
+
+        {!compact && (
+          <div className="px-3 py-2.5 rounded-[12px] bg-[var(--rf-bg-secondary)] border border-[var(--rf-border-default)] space-y-1 text-[11.5px]">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[var(--rf-text-muted)]">Active Role</span>
+              <span className="font-medium text-[var(--rf-text-primary)] capitalize truncate">
+                {role.replace(/_/g, ' ')}
+              </span>
+            </div>
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[var(--rf-text-muted)]">Workspace</span>
+              <span
+                className={
+                  hasWorkspaceToken
+                    ? 'text-[#15966C] dark:text-[#35D6A0] font-medium'
+                    : 'text-[var(--rf-text-muted)]'
+                }
+              >
+                {hasWorkspaceToken ? 'Connected' : 'Not signed in'}
+              </span>
+            </div>
+          </div>
+        )}
       </div>
     </div>
   );
 
   return (
-    <div className="min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex flex-col">
-      {/* Tier 2 Google Maps Demo Key Quota Exceeded Sticky Banner */}
+    <div className="rf-workspace min-h-screen bg-[var(--rf-bg-page)] text-[var(--rf-text-primary)] flex flex-col">
+      {/* Tier 2 Google Maps Demo Key Quota Exceeded Banner */}
       {mapsQuotaExceeded && (
-        <div className="sticky top-0 z-50 bg-amber-600 text-white px-4 py-2 text-xs flex flex-wrap items-center justify-between gap-2">
+        <div className="sticky top-0 z-50 bg-[#B97716] text-white px-4 py-2 text-xs flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2 font-medium">
             <AlertTriangle className="w-4 h-4 shrink-0" />
-            Google Maps Demo Key quota exceeded or restricted — Interactive Coordinate Fallback is active. Attach a billing-enabled Google Maps API key to restore full map tiles.
+            Google Maps Demo Key quota exceeded or restricted — Interactive Coordinate Fallback is active.
           </div>
           <button
             type="button"
@@ -400,14 +591,16 @@ export default function App() {
         </div>
       )}
 
-      {/* Honest Demo Mode Isolation Banner */}
+      {/* Honest Demo Mode Isolation Strip */}
       {mode === 'demo' && (
-        <div className="bg-amber-500/15 border-b border-amber-500/30 px-4 py-1.5 text-[11px] font-mono text-amber-800 dark:text-amber-300 flex flex-wrap items-center justify-between gap-2">
-          <span>DEMO DATA — NOT LIVE OPERATIONAL INFORMATION · Isolated sandbox dataset active</span>
+        <div className="bg-[#B97716]/12 dark:bg-[#FFB547]/10 border-b border-[#B97716]/25 dark:border-[#FFB547]/20 px-4 sm:px-6 py-1.5 text-xs text-[#925C0E] dark:text-[#FFB547] flex flex-wrap items-center justify-between gap-2">
+          <span className="font-medium">
+            Demo Sandbox Mode — Isolated training dataset active (not live operational data)
+          </span>
           <button
             type="button"
             onClick={() => setMode('operational')}
-            className="underline font-semibold hover:text-amber-600 dark:hover:text-amber-200"
+            className="font-semibold underline hover:opacity-80 whitespace-nowrap"
           >
             Switch to Operational Mode
           </button>
@@ -416,60 +609,133 @@ export default function App() {
 
       <div className="flex flex-1 min-h-0">
         {/* Desktop Sidebar */}
-        <aside className="hidden lg:block w-64 shrink-0 border-r border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/90">
-          {renderSidebarContent()}
+        <aside
+          className={`hidden lg:block shrink-0 border-r border-[var(--rf-border-default)] transition-[width] duration-200 ${
+            sidebarCollapsed ? 'w-[76px]' : 'w-[256px]'
+          }`}
+        >
+          <div className="sticky top-0 h-screen">{renderSidebarContent(sidebarCollapsed)}</div>
         </aside>
 
-        {/* Mobile Drawer */}
+        {/* Mobile Slide-Over Drawer */}
         {mobileMenuOpen && (
           <div className="fixed inset-0 z-50 lg:hidden flex">
-            <div className="w-64 bg-white dark:bg-slate-900 border-r border-slate-200 dark:border-slate-800 h-full">
-              {renderSidebarContent()}
+            <div className="w-[264px] border-r border-[var(--rf-border-default)] h-full shadow-2xl">
+              {renderSidebarContent(false)}
             </div>
-            <div className="flex-1 bg-slate-950/60" onClick={() => setMobileMenuOpen(false)} />
+            <div
+              className="flex-1 bg-[#080D18]/70 backdrop-blur-[2px]"
+              onClick={() => setMobileMenuOpen(false)}
+            />
           </div>
         )}
 
         {/* Main Workspace Column */}
         <div className="flex-1 flex flex-col min-w-0">
-          {/* Top Command Bar */}
-          <header className="h-14 border-b border-slate-200 dark:border-slate-800 bg-white/90 dark:bg-slate-900/90 backdrop-blur-xs px-4 flex items-center justify-between gap-3 sticky top-0 z-30">
+          {/* Refined Top Command Bar (64px) */}
+          <header className="h-[64px] border-b border-[var(--rf-border-default)] bg-[var(--rf-bg-topbar)] backdrop-blur-md px-4 sm:px-6 flex items-center justify-between gap-3 sticky top-0 z-30">
+            {/* Left: Menu + Contextual Breadcrumb + Quick Jump Search */}
             <div className="flex items-center gap-3 min-w-0">
               <button
                 type="button"
                 onClick={() => setMobileMenuOpen(true)}
-                className="lg:hidden p-1.5 rounded-lg border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300"
+                className="lg:hidden p-2 rounded-[10px] border border-[var(--rf-border-default)] text-[var(--rf-text-secondary)] hover:bg-[var(--rf-surface-hover)]"
+                aria-label="Open navigation menu"
               >
-                <Menu className="w-5 h-5" />
+                <Menu className="w-4 h-4" />
               </button>
-              <div className="flex items-center gap-2 text-xs font-mono">
+
+              <div className="hidden md:flex items-center gap-2 text-[13px] whitespace-nowrap shrink-0">
+                <span className="text-[var(--rf-text-muted)]">{currentNav.group}</span>
+                <span className="text-[var(--rf-text-muted)]/60">/</span>
+                <span className="font-semibold text-[var(--rf-text-primary)]">{currentNav.label}</span>
+              </div>
+
+              {/* Functional Quick-Jump Search */}
+              <div ref={searchRef} className="relative hidden xl:block ml-3 w-64">
+                <Search className="w-3.5 h-3.5 text-[var(--rf-text-muted)] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type="search"
+                  value={searchQuery}
+                  onFocus={() => setSearchOpen(true)}
+                  onChange={(e) => {
+                    setSearchQuery(e.target.value);
+                    setSearchOpen(true);
+                  }}
+                  placeholder="Jump to module, incident, depot..."
+                  aria-label="Search modules, incidents, and warehouses"
+                  className="w-full h-9 pl-8 pr-3 rounded-[10px] border border-[var(--rf-border-default)] bg-[var(--rf-bg-secondary)] text-xs text-[var(--rf-text-primary)] placeholder:text-[var(--rf-text-muted)] focus:border-[var(--rf-border-focus)] focus:outline-none transition-colors"
+                />
+                {searchOpen && searchQuery.trim().length > 0 && (
+                  <div className="absolute left-0 right-0 mt-1.5 rounded-xl border border-[var(--rf-border-strong)] bg-[var(--rf-surface-elevated)] shadow-[var(--rf-shadow-elevated)] overflow-hidden z-50">
+                    {searchResults.length === 0 ? (
+                      <div className="px-3.5 py-3 text-xs text-[var(--rf-text-muted)]">
+                        No matching modules or records found.
+                      </div>
+                    ) : (
+                      searchResults.map((res) => (
+                        <button
+                          key={res.id}
+                          type="button"
+                          onClick={() => {
+                            setActiveView(res.targetView);
+                            setSearchQuery('');
+                            setSearchOpen(false);
+                          }}
+                          className="w-full text-left px-3.5 py-2.5 hover:bg-[var(--rf-surface-hover)] border-b border-[var(--rf-border-default)] last:border-0 transition-colors"
+                        >
+                          <div className="text-xs font-medium text-[var(--rf-text-primary)] truncate">
+                            {res.title}
+                          </div>
+                          <div className="text-[11px] text-[var(--rf-text-muted)] truncate">
+                            {res.subtitle}
+                          </div>
+                        </button>
+                      ))
+                    )}
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* Right: Real-Time Status, Mode Switch, Offline Queue, Theme, Alerts, Profile */}
+            <div className="flex items-center gap-2 shrink-0">
+              {/* Real WebSocket Connection State */}
+              <div
+                className="hidden sm:flex items-center gap-1.5 px-2.5 h-9 rounded-[10px] border border-[var(--rf-border-default)] bg-[var(--rf-bg-secondary)] text-xs font-mono"
+                title="Live WebSocket connection state"
+              >
                 <Radio
                   className={`w-3.5 h-3.5 ${
                     connectionState === 'LIVE'
-                      ? 'text-emerald-500'
+                      ? 'text-[#15966C] dark:text-[#35D6A0]'
                       : connectionState === 'OFFLINE'
-                      ? 'text-red-500'
-                      : 'text-amber-500'
+                      ? 'text-[#E5465D] dark:text-[#FF5C70]'
+                      : 'text-[#B97716] dark:text-[#FFB547]'
                   }`}
                 />
                 <span
-                  className={
+                  className={`font-semibold ${
                     connectionState === 'LIVE'
-                      ? 'text-emerald-600 dark:text-emerald-400 font-semibold'
-                      : 'text-amber-600 dark:text-amber-400 font-semibold'
-                  }
+                      ? 'text-[#15966C] dark:text-[#35D6A0]'
+                      : connectionState === 'OFFLINE'
+                      ? 'text-[#E5465D] dark:text-[#FF5C70]'
+                      : 'text-[#B97716] dark:text-[#FFB547]'
+                  }`}
                 >
                   {connectionState}
                 </span>
               </div>
-              <div className="hidden sm:flex items-center rounded-lg border border-slate-200 dark:border-slate-800 p-0.5 text-[11px] font-medium">
+
+              {/* Demo / Operational Segmented Control */}
+              <div className="hidden sm:flex items-center rounded-[10px] border border-[var(--rf-border-default)] bg-[var(--rf-bg-secondary)] p-0.5 text-xs font-medium">
                 <button
                   type="button"
                   onClick={() => setMode('demo')}
-                  className={`px-2.5 py-1 rounded-md transition-colors ${
+                  className={`px-2.5 h-8 rounded-[8px] transition-colors whitespace-nowrap ${
                     mode === 'demo'
-                      ? 'bg-amber-500/20 text-amber-700 dark:text-amber-300'
-                      : 'text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
+                      ? 'bg-[var(--rf-surface-elevated)] text-[#B97716] dark:text-[#FFB547] shadow-xs'
+                      : 'text-[var(--rf-text-muted)] hover:text-[var(--rf-text-primary)]'
                   }`}
                 >
                   Demo
@@ -477,18 +743,16 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => setMode('operational')}
-                  className={`px-2.5 py-1 rounded-md transition-colors ${
+                  className={`px-2.5 h-8 rounded-[8px] transition-colors whitespace-nowrap ${
                     mode === 'operational'
-                      ? 'bg-emerald-500/20 text-emerald-700 dark:text-emerald-300'
-                      : 'text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
+                      ? 'bg-[var(--rf-surface-elevated)] text-[#15966C] dark:text-[#35D6A0] shadow-xs'
+                      : 'text-[var(--rf-text-muted)] hover:text-[var(--rf-text-primary)]'
                   }`}
                 >
                   Operational
                 </button>
               </div>
-            </div>
 
-            <div className="flex items-center gap-2">
               <OfflineSyncPanel
                 queuedActions={offlineSync.queuedActions}
                 isSyncing={offlineSync.isSyncing}
@@ -505,8 +769,9 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
-                className="p-2 rounded-lg border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 hover:border-cyan-500"
+                className="w-9 h-9 inline-flex items-center justify-center rounded-[10px] border border-[var(--rf-border-default)] bg-[var(--rf-surface-elevated)] text-[var(--rf-text-secondary)] hover:border-[var(--rf-border-active)] hover:text-[var(--rf-text-primary)] transition-colors"
                 title="Toggle Light / Dark theme"
+                aria-label="Toggle Light and Dark theme"
               >
                 {theme === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
               </button>
@@ -514,30 +779,34 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => setActiveView('notifications')}
-                className="relative p-2 rounded-lg border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 hover:border-cyan-500"
+                className="relative w-9 h-9 inline-flex items-center justify-center rounded-[10px] border border-[var(--rf-border-default)] bg-[var(--rf-surface-elevated)] text-[var(--rf-text-secondary)] hover:border-[var(--rf-border-active)] hover:text-[var(--rf-text-primary)] transition-colors"
                 title="Operational alerts"
+                aria-label="Operational alerts"
               >
                 <Bell className="w-4 h-4" />
                 {unreadAlerts > 0 && (
-                  <span className="absolute -top-1 -right-1 w-4 h-4 rounded-full bg-red-600 text-[10px] font-mono text-white flex items-center justify-center">
+                  <span className="absolute -top-1 -right-1 min-w-[16px] h-4 px-1 rounded-full bg-[#E5465D] dark:bg-[#FF465A] text-[10px] font-mono font-semibold text-white flex items-center justify-center tabular-nums">
                     {unreadAlerts}
                   </span>
                 )}
               </button>
 
               {fbUser ? (
-                <div className="flex items-center gap-2 pl-2 border-l border-slate-200 dark:border-slate-800">
+                <div className="flex items-center gap-2 pl-2 border-l border-[var(--rf-border-default)]">
                   <div className="hidden md:block text-right">
-                    <div className="text-xs font-medium text-slate-900 dark:text-white leading-tight">
+                    <div className="text-xs font-semibold text-[var(--rf-text-primary)] leading-tight">
                       {fbUser.displayName || 'Responder'}
                     </div>
-                    <div className="text-[10px] text-slate-500 truncate max-w-[140px]">{fbUser.email}</div>
+                    <div className="text-[11px] text-[var(--rf-text-muted)] truncate max-w-[140px]">
+                      {fbUser.email}
+                    </div>
                   </div>
                   <button
                     type="button"
                     onClick={() => signOutGoogle()}
-                    className="p-2 rounded-lg border border-slate-200 dark:border-slate-800 text-slate-500 hover:text-red-500"
-                    title="Sign out (clears in-memory Workspace token)"
+                    className="w-9 h-9 inline-flex items-center justify-center rounded-[10px] border border-[var(--rf-border-default)] bg-[var(--rf-surface-elevated)] text-[var(--rf-text-muted)] hover:text-[#E5465D] dark:hover:text-[#FF5C70] transition-colors"
+                    title="Sign out"
+                    aria-label="Sign out"
                   >
                     <LogOut className="w-4 h-4" />
                   </button>
@@ -545,7 +814,7 @@ export default function App() {
               ) : (
                 <button type="button" onClick={handleGoogleSignIn} className="gsi-material-button">
                   <div className="gsi-material-button-content-wrapper">
-                    <span className="gsi-material-button-contents">Sign in with Google</span>
+                    <span className="gsi-material-button-contents">Sign in</span>
                   </div>
                 </button>
               )}
@@ -553,28 +822,37 @@ export default function App() {
           </header>
 
           {authError && (
-            <div className="mx-6 mt-4 p-3 rounded-lg border border-red-500/40 bg-red-500/10 text-xs text-red-600 dark:text-red-300 flex items-center justify-between">
+            <div className="mx-4 sm:mx-7 mt-4 p-3.5 rounded-xl border border-[#E5465D]/40 bg-[#E5465D]/10 text-xs text-[#E5465D] dark:text-[#FF8A98] flex items-center justify-between gap-3">
               <span>{authError}</span>
-              <button type="button" onClick={() => setAuthError(null)}>
-                <X className="w-3.5 h-3.5" />
+              <button
+                type="button"
+                onClick={() => setAuthError(null)}
+                aria-label="Dismiss authentication message"
+              >
+                <X className="w-4 h-4" />
               </button>
             </div>
           )}
 
           {/* Active Command View */}
-          <main className="flex-1 p-5 lg:p-6 max-w-[1600px] w-full mx-auto">
-            {activeView === 'overview' && (
-              <OverviewView
-                mode={mode}
-                analytics={analytics}
-                incidents={incidents}
-                notifications={notifications}
-                recentEvents={recentEvents}
-                integrations={integrations}
-                onNavigate={setActiveView}
-                onRefresh={fetchAllData}
-              />
-            )}
+          <main className="flex-1 p-4 sm:p-6 lg:p-8 max-w-[1560px] w-full mx-auto rf-animate-in">
+            {activeView === 'overview' &&
+              (initialLoading && !analytics ? (
+                <DashboardSkeleton />
+              ) : (
+                <OverviewView
+                  mode={mode}
+                  analytics={analytics}
+                  incidents={incidents}
+                  warehouses={warehouses}
+                  notifications={notifications}
+                  recentEvents={recentEvents}
+                  integrations={integrations}
+                  connectionState={connectionState}
+                  onNavigate={setActiveView}
+                  onRefresh={fetchAllData}
+                />
+              ))}
             {activeView === 'map' && (
               <EmergencyMapView
                 mode={mode}
