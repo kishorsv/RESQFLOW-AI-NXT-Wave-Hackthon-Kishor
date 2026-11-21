@@ -9,6 +9,7 @@ import {
   getCachedApiRead,
   isEffectivelyOffline,
   isSimulatedOffline,
+  setOfflineReplayAuthHeaderProvider,
   subscribeOfflineQueue,
   subscribeSimulatedOffline,
   type OfflineQueuedAction,
@@ -23,27 +24,50 @@ export interface ActorContext {
   orgId: string;
 }
 
-let currentActor: ActorContext = {
-  uid: 'cmd-local-01',
-  name: 'Command Operator',
-  email: 'operator@resqflow.local',
-  role: 'emergency_commander',
-  orgId: 'org-central-cmd',
-};
+let currentActor: ActorContext | null = null;
+// Strictly in-memory session token (NEVER persisted to localStorage or sessionStorage)
+let inMemorySessionToken: string | null = null;
 
-export function setApiActor(actor: ActorContext) {
+export function setApiActor(actor: ActorContext | null) {
   currentActor = actor;
 }
 
-export function getApiActor(): ActorContext {
+export function getApiActor(): ActorContext | null {
   return currentActor;
 }
 
+export function setSessionToken(token: string | null) {
+  inMemorySessionToken = token;
+}
+
+export function getSessionToken(): string | null {
+  return inMemorySessionToken;
+}
+
+setOfflineReplayAuthHeaderProvider(() => {
+  const hdrs: Record<string, string> = { 'X-Requested-With': 'XMLHttpRequest' };
+  if (inMemorySessionToken) {
+    hdrs.Authorization = `Bearer ${inMemorySessionToken}`;
+  }
+  return hdrs;
+});
+
 const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
+
+function isAuthApiPath(path: string): boolean {
+  return path.startsWith('/auth/') || path === '/auth';
+}
 
 function isQueueableApiPath(path: string, method: string): boolean {
   if (!MUTATING_METHODS.has(method.toUpperCase())) return false;
-  if (path.startsWith('/ai/') || path.startsWith('/sync/') || path.endsWith('/risk-explanation')) return false;
+  if (
+    isAuthApiPath(path) ||
+    path.startsWith('/ai/') ||
+    path.startsWith('/sync/') ||
+    path.endsWith('/risk-explanation')
+  ) {
+    return false;
+  }
   return true;
 }
 
@@ -56,6 +80,9 @@ function buildOfflineOptimisticPayload(
   const now = new Date().toISOString();
   const input = (body && typeof body === 'object' ? body : {}) as Record<string, unknown>;
   const mode = input.mode === 'operational' ? 'operational' : 'demo';
+  const actorName = currentActor?.name || 'Operator';
+  const actorOrg = currentActor?.orgId || 'org-central-cmd';
+  const actorUid = currentActor?.uid || 'pending-user';
 
   const base: Record<string, unknown> = {
     queuedOffline: true,
@@ -79,7 +106,7 @@ function buildOfflineOptimisticPayload(
       region: String(input.region || 'Pending sync'),
       reportedAt: now,
       source: String(input.source || 'Offline Field Queue'),
-      reporter: currentActor.name,
+      reporter: actorName,
       peopleAffected: Number(input.peopleAffected ?? 0),
       vulnerablePopulation: Number(input.vulnerablePopulation ?? 0),
       estimatedImpactAreaKm2: Number(input.estimatedImpactAreaKm2 ?? 1),
@@ -88,10 +115,10 @@ function buildOfflineOptimisticPayload(
       verificationStatus: 'unverified',
       riskScore: null,
       priorityScore: null,
-      assignedOrgId: currentActor.orgId,
+      assignedOrgId: actorOrg,
       assignedTeam: String(input.assignedTeam || 'Pending Sync'),
       mode,
-      ownerId: currentActor.uid,
+      ownerId: actorUid,
       notes: [],
       history: [],
       createdAt: now,
@@ -113,7 +140,7 @@ function buildOfflineOptimisticPayload(
     base.warehouse = {
       id: actionId,
       ...input,
-      orgId: currentActor.orgId,
+      orgId: actorOrg,
       usedUnits: 0,
       mode,
       lastVerified: now,
@@ -144,6 +171,24 @@ function buildOfflineOptimisticPayload(
   return base;
 }
 
+export class ApiError extends Error {
+  status: number;
+  code?: string;
+
+  constructor(message: string, status: number, code?: string) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.code = code;
+  }
+}
+
+function notifySessionExpired(path: string, status: number) {
+  if (status === 401 && !isAuthApiPath(path) && typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('resqflow-session-expired'));
+  }
+}
+
 export async function apiRequest<T = any>(
   path: string,
   options: { method?: string; body?: unknown } = {}
@@ -151,56 +196,68 @@ export async function apiRequest<T = any>(
   const method = (options.method || 'GET').toUpperCase();
   const fullUrl = `/api/v1${path}`;
   const serializedBody = options.body !== undefined ? JSON.stringify(options.body) : null;
+  const authPath = isAuthApiPath(path);
 
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
-    'x-resqflow-uid': currentActor.uid,
-    'x-resqflow-name': currentActor.name,
-    'x-resqflow-email': currentActor.email,
-    'x-resqflow-role': currentActor.role,
-    'x-resqflow-org': currentActor.orgId,
+    'X-Requested-With': 'XMLHttpRequest',
   };
+  if (inMemorySessionToken) {
+    headers.Authorization = `Bearer ${inMemorySessionToken}`;
+  }
 
-  // 1. GET requests: IndexedDB read-through cache when offline or unreachable
+  // 1. GET requests: IndexedDB read-through cache when offline or unreachable (never cache /auth/*)
   if (method === 'GET') {
-    if (isEffectivelyOffline()) {
+    if (!authPath && isEffectivelyOffline()) {
       const cached = await getCachedApiRead<T>(fullUrl);
       if (cached) return cached.data;
-      throw new Error('Offline Mode: no cached snapshot available for this view yet.');
+      throw new ApiError('Offline Mode: no cached snapshot available for this view yet.', 0, 'OFFLINE');
     }
 
     try {
-      const resp = await fetch(fullUrl, { method, headers });
+      const resp = await fetch(fullUrl, {
+        method,
+        headers,
+        credentials: 'include',
+      });
       const contentType = resp.headers.get('content-type') || '';
       if (!resp.ok) {
         let errMsg = `HTTP ${resp.status}`;
+        let errCode: string | undefined;
         try {
           if (contentType.includes('application/json')) {
             const json = await resp.json();
             errMsg = json.error || errMsg;
+            errCode = json.code;
           } else {
             errMsg = (await resp.text()) || errMsg;
           }
         } catch {
           // keep default errMsg
         }
-        throw new Error(errMsg);
+        notifySessionExpired(path, resp.status);
+        throw new ApiError(errMsg, resp.status, errCode);
       }
 
       if (contentType.includes('application/json')) {
         const data = (await resp.json()) as T;
-        void cacheApiRead(fullUrl, data);
+        if (!authPath) {
+          void cacheApiRead(fullUrl, data);
+        }
         return data;
       }
       return (await resp.text()) as unknown as T;
     } catch (err) {
-      const cached = await getCachedApiRead<T>(fullUrl);
-      if (cached) return cached.data;
+      if (err instanceof ApiError) throw err;
+      if (!authPath) {
+        const cached = await getCachedApiRead<T>(fullUrl);
+        if (cached) return cached.data;
+      }
       throw err;
     }
   }
 
-  // 2. Mutating requests: Persistent Offline Queue + Idempotency ID
+  // 2. Mutating requests: Persistent Offline Queue + Idempotency ID (never queue /auth/*)
   const queueable = isQueueableApiPath(path, method);
   let actionId = '';
   if (queueable) {
@@ -213,17 +270,24 @@ export async function apiRequest<T = any>(
     const bodyObj = (options.body && typeof options.body === 'object' ? options.body : {}) as Record<string, unknown>;
     const mode = bodyObj.mode === 'operational' ? 'operational' : 'demo';
 
+    // Strip Authorization token before saving to IndexedDB so secrets are never persisted at rest
+    const safeStoredHeaders: Record<string, string> = {
+      'Content-Type': 'application/json',
+      'X-Requested-With': 'XMLHttpRequest',
+      'x-resqflow-offline-action-id': actionId || generateOfflineActionId(),
+    };
+
     await enqueueOfflineAction({
-      id: actionId || generateOfflineActionId(),
+      id: safeStoredHeaders['x-resqflow-offline-action-id'],
       url: fullUrl,
       method,
-      headers,
+      headers: safeStoredHeaders,
       body: serializedBody,
       label,
       mode,
     });
 
-    return buildOfflineOptimisticPayload(path, options.body, actionId, label) as T;
+    return buildOfflineOptimisticPayload(path, options.body, safeStoredHeaders['x-resqflow-offline-action-id'], label) as T;
   };
 
   if (queueable && isEffectivelyOffline()) {
@@ -231,13 +295,20 @@ export async function apiRequest<T = any>(
   }
 
   if (!queueable && isEffectivelyOffline()) {
-    throw new Error('This live AI action requires an active network connection.');
+    throw new ApiError(
+      authPath
+        ? 'An active internet connection is required to sign in or manage your account.'
+        : 'This live AI action requires an active network connection.',
+      0,
+      'OFFLINE'
+    );
   }
 
   try {
     const resp = await fetch(fullUrl, {
       method,
       headers,
+      credentials: 'include',
       body: serializedBody ?? undefined,
     });
 
@@ -251,17 +322,20 @@ export async function apiRequest<T = any>(
     const contentType = resp.headers.get('content-type') || '';
     if (!resp.ok) {
       let errMsg = `HTTP ${resp.status}`;
+      let errCode: string | undefined;
       try {
         if (contentType.includes('application/json')) {
           const json = await resp.json();
           errMsg = json.error || errMsg;
+          errCode = json.code;
         } else {
           errMsg = (await resp.text()) || errMsg;
         }
       } catch {
         // keep default errMsg
       }
-      throw new Error(errMsg);
+      notifySessionExpired(path, resp.status);
+      throw new ApiError(errMsg, resp.status, errCode);
     }
 
     if (contentType.includes('application/json')) {
@@ -269,6 +343,7 @@ export async function apiRequest<T = any>(
     }
     return (await resp.text()) as unknown as T;
   } catch (err) {
+    if (err instanceof ApiError) throw err;
     // Only fall back to persistent offline queue on transport/network failure (TypeError)
     if (queueable && err instanceof TypeError) {
       return queueMutationLocally();
@@ -279,7 +354,8 @@ export async function apiRequest<T = any>(
 
 export function useOfflineSync(
   onSynced?: (result: OfflineSyncResult) => void,
-  connectionState?: RealtimeConnectionState
+  connectionState?: RealtimeConnectionState,
+  enabled = true
 ) {
   const [queuedActions, setQueuedActions] = useState<OfflineQueuedAction[]>([]);
   const [isSyncing, setIsSyncing] = useState(false);
@@ -294,6 +370,7 @@ export function useOfflineSync(
   const prevSimOfflineRef = useRef<boolean>(simulatedOffline);
 
   const triggerSync = useCallback(async (force = false) => {
+    if (!enabled) return null;
     if (!force && isEffectivelyOffline()) return null;
     setIsSyncing(true);
     try {
@@ -306,9 +383,11 @@ export function useOfflineSync(
     } finally {
       setIsSyncing(false);
     }
-  }, []);
+  }, [enabled]);
 
   useEffect(() => {
+    if (!enabled) return;
+
     const unsubQueue = subscribeOfflineQueue((actions, result) => {
       setQueuedActions(actions);
       if (result && (result.syncedCount > 0 || result.failedCount > 0)) {
@@ -328,7 +407,6 @@ export function useOfflineSync(
     const handleOnline = () => {
       setBrowserOnline(true);
       if (!isSimulatedOffline()) {
-        // Ask active Service Worker to sync too, and flush directly for immediate responsiveness
         try {
           navigator.serviceWorker?.controller?.postMessage({ type: 'FLUSH_OFFLINE_QUEUE' });
         } catch {
@@ -356,7 +434,6 @@ export function useOfflineSync(
     window.addEventListener('offline', handleOffline);
     navigator.serviceWorker?.addEventListener('message', handleSwMessage);
 
-    // Flush any leftover actions persisted from a prior offline session if currently online
     if (!isEffectivelyOffline()) {
       void triggerSync();
     }
@@ -368,14 +445,18 @@ export function useOfflineSync(
       window.removeEventListener('offline', handleOffline);
       navigator.serviceWorker?.removeEventListener('message', handleSwMessage);
     };
-  }, [triggerSync]);
+  }, [enabled, triggerSync]);
 
-  // Auto-flush whenever real-time WebSocket transitions to LIVE with pending actions
   useEffect(() => {
-    if (connectionState === 'LIVE' && !isEffectivelyOffline() && queuedActions.some((a) => a.status === 'pending')) {
+    if (
+      enabled &&
+      connectionState === 'LIVE' &&
+      !isEffectivelyOffline() &&
+      queuedActions.some((a) => a.status === 'pending')
+    ) {
       void triggerSync();
     }
-  }, [connectionState, queuedActions, triggerSync]);
+  }, [enabled, connectionState, queuedActions, triggerSync]);
 
   return {
     queuedActions,
@@ -389,8 +470,10 @@ export function useOfflineSync(
   };
 }
 
-export function useRealtimeEvents(onEvent: (event: SystemEvent) => void) {
-  const [connectionState, setConnectionState] = useState<RealtimeConnectionState>('CONNECTING');
+export function useRealtimeEvents(onEvent: (event: SystemEvent) => void, enabled = true) {
+  const [connectionState, setConnectionState] = useState<RealtimeConnectionState>(
+    enabled ? 'CONNECTING' : 'OFFLINE'
+  );
   const [connectedClients, setConnectedClients] = useState<number>(1);
   const [recentEvents, setRecentEvents] = useState<SystemEvent[]>([]);
   const lastEventIdRef = useRef<string | null>(null);
@@ -398,6 +481,11 @@ export function useRealtimeEvents(onEvent: (event: SystemEvent) => void) {
   onEventRef.current = onEvent;
 
   useEffect(() => {
+    if (!enabled) {
+      setConnectionState('OFFLINE');
+      return;
+    }
+
     let active = true;
     let ws: WebSocket | null = null;
     let reconnectAttempt = 0;
@@ -435,10 +523,15 @@ export function useRealtimeEvents(onEvent: (event: SystemEvent) => void) {
       setConnectionState(reconnectAttempt > 0 ? 'RECONNECTING' : 'CONNECTING');
 
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const cursorParam = lastEventIdRef.current
-        ? `?sinceEventId=${encodeURIComponent(lastEventIdRef.current)}`
-        : '';
-      const url = `${proto}//${window.location.host}/ws/events${cursorParam}`;
+      const params = new URLSearchParams();
+      if (lastEventIdRef.current) {
+        params.set('sinceEventId', lastEventIdRef.current);
+      }
+      if (inMemorySessionToken) {
+        params.set('sessionToken', inMemorySessionToken);
+      }
+      const queryStr = params.toString() ? `?${params.toString()}` : '';
+      const url = `${proto}//${window.location.host}/ws/events${queryStr}`;
 
       try {
         ws = new WebSocket(url);
@@ -538,7 +631,7 @@ export function useRealtimeEvents(onEvent: (event: SystemEvent) => void) {
       window.removeEventListener('offline', handleOffline);
       cleanupSocket();
     };
-  }, []);
+  }, [enabled]);
 
   return { connectionState, connectedClients, recentEvents };
 }

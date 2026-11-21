@@ -13,7 +13,7 @@ import {
   Shield,
   Sliders,
 } from 'lucide-react';
-import { apiRequest } from '../../lib/api';
+import { apiRequest, setSessionToken } from '../../lib/api';
 import { ConfirmModal } from '../ConfirmModal';
 import type {
   AlertRecord,
@@ -326,7 +326,9 @@ interface AdminOrgSettingsViewProps {
   mode: DataMode;
   initialSection?: 'organizations' | 'admin' | 'settings';
   currentRole: UserRole;
-  onChangeRole: (role: UserRole) => void;
+  baseRole?: UserRole;
+  userProvider?: 'password' | 'google' | 'both';
+  onChangeRole: (role: UserRole) => Promise<void> | void;
   onChangeMode: (mode: DataMode) => void;
   theme: 'dark' | 'light';
   onToggleTheme: () => void;
@@ -348,6 +350,8 @@ export const AdminOrgSettingsView: React.FC<AdminOrgSettingsViewProps> = ({
   mode,
   initialSection = 'admin',
   currentRole,
+  baseRole = currentRole,
+  userProvider = 'password',
   onChangeRole,
   onChangeMode,
   theme,
@@ -360,7 +364,11 @@ export const AdminOrgSettingsView: React.FC<AdminOrgSettingsViewProps> = ({
   const [healthSummary, setHealthSummary] = useState<any>(null);
   const [confirmReset, setConfirmReset] = useState(false);
   const [resetting, setResetting] = useState(false);
+  const [roleUpdating, setRoleUpdating] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
+  const [currentPassword, setCurrentPassword] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [changingPassword, setChangingPassword] = useState(false);
 
   useEffect(() => {
     Promise.all([
@@ -396,6 +404,46 @@ export const AdminOrgSettingsView: React.FC<AdminOrgSettingsViewProps> = ({
     }
   };
 
+  const handleRoleSelect = async (nextRole: UserRole) => {
+    setRoleUpdating(true);
+    setFeedback(null);
+    try {
+      await onChangeRole(nextRole);
+      setFeedback(`Active operational role updated to ${nextRole.replace(/_/g, ' ')}.`);
+    } catch (err) {
+      setFeedback(err instanceof Error ? err.message : 'Role update failed');
+    } finally {
+      setRoleUpdating(false);
+    }
+  };
+
+  const handlePasswordChange = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setChangingPassword(true);
+    setFeedback(null);
+    try {
+      const res = await apiRequest<{ message?: string; sessionToken?: string }>('/auth/change-password', {
+        method: 'POST',
+        body: {
+          currentPassword: currentPassword || undefined,
+          newPassword,
+        },
+      });
+      if (res.sessionToken) {
+        setSessionToken(res.sessionToken);
+      }
+      setCurrentPassword('');
+      setNewPassword('');
+      setFeedback(res.message || 'Password updated successfully.');
+    } catch (err) {
+      setFeedback(err instanceof Error ? err.message : 'Unable to update password.');
+    } finally {
+      setChangingPassword(false);
+    }
+  };
+
+  const canSwitchRoles = baseRole === 'super_admin';
+
   return (
     <div className="space-y-6">
       <div>
@@ -422,8 +470,9 @@ export const AdminOrgSettingsView: React.FC<AdminOrgSettingsViewProps> = ({
           </div>
           <select
             value={currentRole}
-            onChange={(e) => onChangeRole(e.target.value as UserRole)}
-            className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-white"
+            disabled={!canSwitchRoles || roleUpdating}
+            onChange={(e) => void handleRoleSelect(e.target.value as UserRole)}
+            className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-white disabled:opacity-60"
           >
             {ROLES.map((r) => (
               <option key={r} value={r}>
@@ -432,8 +481,40 @@ export const AdminOrgSettingsView: React.FC<AdminOrgSettingsViewProps> = ({
             ))}
           </select>
           <p className="text-[11px] text-slate-500">
-            Enforced server-side on every /api/v1 endpoint. Switching to citizen_reporter or analyst will return HTTP 403 on restricted commander approvals.
+            {canSwitchRoles
+              ? 'Super Admin verified: server enforces your selected perspective on every /api/v1 endpoint.'
+              : `Assigned account role (${baseRole.replace(/_/g, ' ')}). Role changes are restricted to super_admin accounts on the server.`}
           </p>
+          <form onSubmit={handlePasswordChange} className="pt-2 border-t border-slate-200 dark:border-slate-800 space-y-2">
+            <div className="font-medium text-slate-700 dark:text-slate-200">
+              {userProvider === 'google' ? 'Set Account Password' : 'Update Account Password'}
+            </div>
+            {userProvider !== 'google' && (
+              <input
+                type="password"
+                value={currentPassword}
+                onChange={(e) => setCurrentPassword(e.target.value)}
+                placeholder="Current password"
+                autoComplete="current-password"
+                className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-white"
+              />
+            )}
+            <input
+              type="password"
+              value={newPassword}
+              onChange={(e) => setNewPassword(e.target.value)}
+              placeholder="New password (8+ chars, A-z, 0-9)"
+              autoComplete="new-password"
+              className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-white"
+            />
+            <button
+              type="submit"
+              disabled={changingPassword || newPassword.length < 8}
+              className="w-full py-1.5 rounded-lg bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-white font-medium"
+            >
+              {changingPassword ? 'Updating...' : 'Save Password'}
+            </button>
+          </form>
         </div>
 
         <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/80 p-4 space-y-2.5">

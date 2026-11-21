@@ -297,6 +297,12 @@ export async function clearFailedActions(): Promise<void> {
   }
 }
 
+let replayAuthHeaderProvider: (() => Record<string, string>) | null = null;
+
+export function setOfflineReplayAuthHeaderProvider(fn: () => Record<string, string>) {
+  replayAuthHeaderProvider = fn;
+}
+
 async function executeFlushUnsafe(bypassOfflineCheck = false): Promise<OfflineSyncResult> {
   const actions = await getQueuedActions();
   const pending = actions.filter((a) => a.status === 'pending' || a.status === 'syncing');
@@ -331,8 +337,11 @@ async function executeFlushUnsafe(bypassOfflineCheck = false): Promise<OfflineSy
     await updateQueuedAction(syncingRecord);
 
     try {
+      const dynamicAuthHeaders = replayAuthHeaderProvider ? replayAuthHeaderProvider() : {};
       const headers: Record<string, string> = {
         ...action.headers,
+        ...dynamicAuthHeaders,
+        'X-Requested-With': 'XMLHttpRequest',
         'x-resqflow-offline-action-id': action.id,
         'x-resqflow-offline-replay': 'true',
       };
@@ -340,6 +349,7 @@ async function executeFlushUnsafe(bypassOfflineCheck = false): Promise<OfflineSy
       const resp = await fetch(action.url, {
         method: action.method,
         headers,
+        credentials: 'include',
         body: action.body ?? undefined,
       });
 

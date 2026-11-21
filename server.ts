@@ -137,7 +137,12 @@ import {
   updateVehicleStatus,
   verifyDeliveryConfirmation,
 } from './server/logisticsEngine.ts';
-import { attachActor, AuthedRequest, rateLimit, requirePermission } from './server/rbac.ts';
+import {
+  createAuthRouter,
+  resolveSessionFromRawUpgrade,
+  verifyCsrfForCookieAuth,
+} from './server/auth.ts';
+import { attachActor, AuthedRequest, rateLimit, requireAuth, requirePermission } from './server/rbac.ts';
 import { store } from './server/store.ts';
 
 const PORT = Number(process.env.PORT || 3000);
@@ -161,11 +166,34 @@ function csvEscape(val: unknown): string {
 }
 
 const app = express();
+app.set('trust proxy', 1);
 app.use(express.json({ limit: '50mb' }));
 app.use(rateLimit(360));
 app.use(attachActor);
 
 const api = express.Router();
+
+// ============================================================================
+// 0A. PUBLIC AUTHENTICATION & LIVENESS ROUTES
+// ============================================================================
+
+api.use('/auth', createAuthRouter());
+
+api.get('/health', (_req, res) => {
+  res.json({
+    status: 'ok',
+    service: 'resqflow-ai',
+    uptimeSec: Math.round((Date.now() - bootTime) / 1000),
+    timestamp: new Date().toISOString(),
+    databaseBackend: 'Firebase Firestore + Server Persistent Store',
+    geminiConfigured: Boolean(process.env.GEMINI_API_KEY),
+    googleMapsConfigured: Boolean(process.env.GOOGLE_MAPS_API_KEY || process.env.VITE_GOOGLE_MAPS_API_KEY),
+  });
+});
+
+// Require verified session + CSRF check for all operational API routes below
+api.use(requireAuth);
+api.use(verifyCsrfForCookieAuth);
 
 // ============================================================================
 // 0. OFFLINE QUEUE IDEMPOTENCY & REPLAY MIDDLEWARE
@@ -250,20 +278,8 @@ api.get('/sync/status', (_req, res) => {
 });
 
 // ============================================================================
-// 1. HEALTH & OBSERVABILITY ENDPOINTS
+// 1. OBSERVABILITY ENDPOINTS (Authenticated; /health mounted publicly above)
 // ============================================================================
-
-api.get('/health', (_req, res) => {
-  res.json({
-    status: 'ok',
-    service: 'resqflow-ai',
-    uptimeSec: Math.round((Date.now() - bootTime) / 1000),
-    timestamp: new Date().toISOString(),
-    databaseBackend: 'Firebase Firestore + Server Persistent Store',
-    geminiConfigured: Boolean(process.env.GEMINI_API_KEY),
-    googleMapsConfigured: Boolean(process.env.GOOGLE_MAPS_API_KEY || process.env.VITE_GOOGLE_MAPS_API_KEY),
-  });
-});
 
 api.get('/health/database', (_req, res) => {
   res.json({
@@ -5689,14 +5705,25 @@ async function startServer() {
 
   server.on('upgrade', (request, socket, head) => {
     const pathname = new URL(request.url || '/', 'http://localhost').pathname;
-    if (pathname === '/ws/events') {
-      eventsWss.handleUpgrade(request, socket, head, (ws) => {
-        eventsWss.emit('connection', ws, request);
-      });
-    } else if (pathname === '/ws/live-voice') {
-      liveVoiceWss.handleUpgrade(request, socket, head, (ws) => {
-        liveVoiceWss.emit('connection', ws, request);
-      });
+    if (pathname === '/ws/events' || pathname === '/ws/live-voice') {
+      const resolved = resolveSessionFromRawUpgrade(request.headers.cookie, request.url);
+      if (!resolved) {
+        socket.write(
+          'HTTP/1.1 401 Unauthorized\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nAuthentication required.'
+        );
+        socket.destroy();
+        return;
+      }
+
+      if (pathname === '/ws/events') {
+        eventsWss.handleUpgrade(request, socket, head, (ws) => {
+          eventsWss.emit('connection', ws, request);
+        });
+      } else {
+        liveVoiceWss.handleUpgrade(request, socket, head, (ws) => {
+          liveVoiceWss.emit('connection', ws, request);
+        });
+      }
     }
     // Let Vite handle any other upgrade requests if HMR is active
   });

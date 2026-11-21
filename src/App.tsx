@@ -17,6 +17,7 @@ import {
   Gauge,
   Globe,
   LayoutDashboard,
+  Loader2,
   LogOut,
   Map as MapIcon,
   Menu,
@@ -33,22 +34,39 @@ import {
   Warehouse as WarehouseIcon,
   X,
 } from 'lucide-react';
-import { apiRequest, setApiActor, useOfflineSync, useRealtimeEvents } from './lib/api';
+import {
+  apiRequest,
+  setApiActor,
+  setSessionToken,
+  useOfflineSync,
+  useRealtimeEvents,
+} from './lib/api';
+import {
+  buildDashboardPath,
+  buildLoginUrl,
+  navigateTo,
+  parseAppRoute,
+  sanitizeReturnPath,
+  type ParsedAppRoute,
+} from './lib/authRoutes';
 import { OfflineSyncPanel } from './components/OfflineSyncPanel';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { BrandMark } from './components/ui/BrandMark';
 import { DashboardSkeleton } from './components/ui/DesignPrimitives';
 import {
   auth,
+  mapFirebaseAuthError,
   signInWithGoogleWorkspace,
   signOutGoogle,
   subscribeWorkspaceToken,
+  syncFirestoreUserProfile,
   testFirestoreConnection,
 } from './lib/firebase';
 import type {
   AlertRecord,
   Allocation,
   AppNotification,
+  AuthUserProfile,
   DataMode,
   Dispatch,
   Incident,
@@ -66,6 +84,7 @@ import { AIIntelligenceView } from './components/views/AIIntelligenceView';
 import { AgentCenterView } from './components/views/AgentCenterView';
 import { AllocationView } from './components/views/AllocationView';
 import { AnalyticsView } from './components/views/AnalyticsView';
+import { AuthView } from './components/views/AuthView';
 import { EmergencyMapView } from './components/views/EmergencyMapView';
 import { IncidentsView } from './components/views/IncidentsView';
 import { LandingView } from './components/views/LandingView';
@@ -109,12 +128,22 @@ const NAV_ITEMS: NavItem[] = [
   { id: 'settings', label: 'System Settings', group: 'Management', icon: Settings },
 ];
 
+const AUTH_BROADCAST_CHANNEL = 'resqflow-auth-bus';
+
+function broadcastAuthChange(type: 'SIGNED_IN' | 'SIGNED_OUT' | 'ROLE_UPDATED') {
+  try {
+    if (typeof BroadcastChannel !== 'undefined') {
+      const ch = new BroadcastChannel(AUTH_BROADCAST_CHANNEL);
+      ch.postMessage({ type, at: Date.now() });
+      ch.close();
+    }
+  } catch {
+    // BroadcastChannel unavailable in older runtimes
+  }
+}
+
 export default function App() {
-  const [showLanding, setShowLanding] = useState<boolean>(() => {
-    if (typeof window === 'undefined') return true;
-    return window.location.hash !== '#command';
-  });
-  const [activeView, setActiveView] = useState<string>('overview');
+  const [route, setRoute] = useState<ParsedAppRoute>(() => parseAppRoute());
   const [selectedAISessionId, setSelectedAISessionId] = useState<string | null>(null);
   const [mode, setMode] = useState<DataMode>('demo');
   const [theme, setTheme] = useState<'dark' | 'light'>(() => {
@@ -125,20 +154,25 @@ export default function App() {
       return 'dark';
     }
   });
-  const [role, setRole] = useState<UserRole>('emergency_commander');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [initialLoading, setInitialLoading] = useState(true);
+
+  // Authoritative Auth & Session State
+  const [authUser, setAuthUser] = useState<AuthUserProfile | null>(null);
+  const [authLoading, setAuthLoading] = useState<boolean>(true);
+  const [sessionNotice, setSessionNotice] = useState<string | null>(null);
+  const [authError, setAuthError] = useState<string | null>(null);
+  const explicitSignOutRef = useRef<boolean>(false);
+
+  // Firebase User & Workspace OAuth Token State
+  const [fbUser, setFbUser] = useState<User | null>(null);
+  const [hasWorkspaceToken, setHasWorkspaceToken] = useState(false);
 
   // Quick-jump search state
   const [searchQuery, setSearchQuery] = useState('');
   const [searchOpen, setSearchOpen] = useState(false);
   const searchRef = useRef<HTMLDivElement>(null);
-
-  // Firebase Auth & Workspace Token State
-  const [fbUser, setFbUser] = useState<User | null>(null);
-  const [hasWorkspaceToken, setHasWorkspaceToken] = useState(false);
-  const [authError, setAuthError] = useState<string | null>(null);
 
   // Tier 2 GMP Demo Key Quota Exceeded Banner
   const [mapsQuotaExceeded, setMapsQuotaExceeded] = useState<boolean>(() =>
@@ -159,6 +193,42 @@ export default function App() {
   const [aiTasks, setAiTasks] = useState<StructuredAIAgentOutput[]>([]);
   const [analytics, setAnalytics] = useState<any>(null);
   const [integrations, setIntegrations] = useState<IntegrationHealth[]>([]);
+
+  const isAuthenticated = Boolean(authUser);
+  const activeView = route.kind === 'dashboard' ? route.view : 'overview';
+  const role: UserRole = authUser?.role || 'field_responder';
+
+  const clearOperationalSnapshots = useCallback(() => {
+    setIncidents([]);
+    setRequests([]);
+    setWarehouses([]);
+    setInventory([]);
+    setMovements([]);
+    setAllocations([]);
+    setVehicles([]);
+    setDispatches([]);
+    setNotifications([]);
+    setAlerts([]);
+    setAiTasks([]);
+    setAnalytics(null);
+    setIntegrations([]);
+    setInitialLoading(true);
+  }, []);
+
+  // Listen to History API, hashchange, and custom route change events
+  useEffect(() => {
+    const syncRoute = () => {
+      setRoute(parseAppRoute());
+    };
+    window.addEventListener('popstate', syncRoute);
+    window.addEventListener('hashchange', syncRoute);
+    window.addEventListener('resqflow-route-change', syncRoute);
+    return () => {
+      window.removeEventListener('popstate', syncRoute);
+      window.removeEventListener('hashchange', syncRoute);
+      window.removeEventListener('resqflow-route-change', syncRoute);
+    };
+  }, []);
 
   // Apply & persist Dark/Light theme class to html root
   useEffect(() => {
@@ -203,33 +273,157 @@ export default function App() {
     return () => window.removeEventListener('gmp-quota-exceeded', handler);
   }, []);
 
-  // Firebase auth observer & startup connectivity check
+  // Restore server session cleanly on mount and whenever another tab changes auth state
+  const verifyServerSession = useCallback(async (): Promise<AuthUserProfile | null> => {
+    try {
+      const res = await apiRequest<{ authenticated: boolean; user: AuthUserProfile | null }>('/auth/session');
+      if (res.authenticated && res.user) {
+        setAuthUser(res.user);
+        return res.user;
+      }
+      setAuthUser(null);
+      return null;
+    } catch {
+      setAuthUser(null);
+      return null;
+    }
+  }, []);
+
   useEffect(() => {
+    let active = true;
     testFirestoreConnection().catch(() => {});
+
+    const bootstrapAuth = async () => {
+      try {
+        const restored = await verifyServerSession();
+        if (!active) return;
+        if (!restored && auth.currentUser && !explicitSignOutRef.current) {
+          // Seamless recovery for Firebase Google users if cross-site cookie was restricted
+          try {
+            const idToken = await auth.currentUser.getIdToken();
+            const exchanged = await apiRequest<{
+              authenticated: boolean;
+              user: AuthUserProfile;
+              sessionToken?: string;
+            }>('/auth/firebase-exchange', {
+              method: 'POST',
+              body: { idToken },
+            });
+            if (active && exchanged.authenticated && exchanged.user) {
+              setSessionToken(exchanged.sessionToken || null);
+              setAuthUser(exchanged.user);
+            }
+          } catch {
+            // Stay signed out cleanly
+          }
+        }
+      } finally {
+        if (active) setAuthLoading(false);
+      }
+    };
+
+    void bootstrapAuth();
+
     const unsubAuth = onAuthStateChanged(auth, (u) => {
       setFbUser(u);
     });
     const unsubToken = subscribeWorkspaceToken((tok) => {
       setHasWorkspaceToken(Boolean(tok));
     });
+
+    // Multi-tab authentication synchronization
+    let channel: BroadcastChannel | null = null;
+    try {
+      if (typeof BroadcastChannel !== 'undefined') {
+        channel = new BroadcastChannel(AUTH_BROADCAST_CHANNEL);
+        channel.onmessage = (evt: MessageEvent<{ type?: string }>) => {
+          if (evt.data?.type === 'SIGNED_OUT') {
+            setSessionToken(null);
+            setAuthUser(null);
+            clearOperationalSnapshots();
+            setSessionNotice('You were signed out in another tab.');
+          } else if (evt.data?.type === 'SIGNED_IN' || evt.data?.type === 'ROLE_UPDATED') {
+            void verifyServerSession();
+          }
+        };
+      }
+    } catch {
+      // ignore
+    }
+
+    // Handle 401 session expiration from operational API calls gracefully
+    const handleSessionExpired = () => {
+      setSessionToken(null);
+      setAuthUser(null);
+      clearOperationalSnapshots();
+      setSessionNotice('Your session has expired. Please sign in again to continue.');
+      const currentRoute = parseAppRoute();
+      if (currentRoute.kind === 'dashboard') {
+        navigateTo(buildLoginUrl(currentRoute.rawPath), { replace: true });
+      }
+    };
+
+    window.addEventListener('resqflow-session-expired', handleSessionExpired);
+
     return () => {
+      active = false;
       unsubAuth();
       unsubToken();
+      window.removeEventListener('resqflow-session-expired', handleSessionExpired);
+      try {
+        channel?.close();
+      } catch {
+        // ignore
+      }
     };
+  }, [verifyServerSession, clearOperationalSnapshots]);
+
+  // Keep client actor context mirrored strictly for offline optimistic UI metadata
+  useEffect(() => {
+    if (authUser) {
+      setApiActor({
+        uid: authUser.uid,
+        name: authUser.name,
+        email: authUser.email,
+        role: authUser.role,
+        orgId: authUser.orgId,
+      });
+    } else {
+      setApiActor(null);
+    }
+  }, [authUser]);
+
+  // Declarative Route Guard: prevent unauthorized access, blank screens, and redirect loops
+  useEffect(() => {
+    if (authLoading) return;
+
+    if (route.kind === 'dashboard' && !isAuthenticated) {
+      navigateTo(buildLoginUrl(route.rawPath), { replace: true });
+      return;
+    }
+
+    if (
+      isAuthenticated &&
+      (route.kind === 'login' ||
+        route.kind === 'signup' ||
+        route.kind === 'forgot-password' ||
+        route.kind === 'auth-callback')
+    ) {
+      const target = sanitizeReturnPath(route.next, '/dashboard');
+      navigateTo(target, { replace: true });
+    }
+  }, [authLoading, isAuthenticated, route]);
+
+  const setActiveView = useCallback((nextView: string) => {
+    const targetPath = buildDashboardPath(nextView);
+    navigateTo(targetPath);
+    if (typeof window !== 'undefined') {
+      window.scrollTo({ top: 0 });
+    }
   }, []);
 
-  // Sync RBAC API headers whenever user or selected role changes
-  useEffect(() => {
-    setApiActor({
-      uid: fbUser?.uid || 'cmd-local-01',
-      name: fbUser?.displayName || 'Command Operator',
-      email: fbUser?.email || 'operator@resqflow.local',
-      role,
-      orgId: 'org-central-cmd',
-    });
-  }, [fbUser, role]);
-
   const fetchAllData = useCallback(async () => {
+    if (!isAuthenticated) return;
     try {
       const [inc, req, wh, inv, alloc, veh, dsp, notif, alrt, tasks, an, health] = await Promise.all([
         apiRequest<{ incidents: Incident[] }>(`/incidents?mode=${mode}`),
@@ -263,9 +457,10 @@ export default function App() {
     } finally {
       setInitialLoading(false);
     }
-  }, [mode]);
+  }, [isAuthenticated, mode]);
 
   const refreshInventorySlice = useCallback(async () => {
+    if (!isAuthenticated) return;
     try {
       const [wh, inv, req, alrt, notif] = await Promise.all([
         apiRequest<{ warehouses: Warehouse[] }>(`/warehouses?mode=${mode}`),
@@ -283,9 +478,10 @@ export default function App() {
     } catch (err) {
       console.error('Failed to refresh inventory real-time slice:', err);
     }
-  }, [mode]);
+  }, [isAuthenticated, mode]);
 
   const refreshLogisticsSlice = useCallback(async () => {
+    if (!isAuthenticated) return;
     try {
       const [alloc, veh, dsp, req, inv, alrt, notif] = await Promise.all([
         apiRequest<{ allocations: Allocation[] }>(`/allocations?mode=${mode}`),
@@ -307,17 +503,19 @@ export default function App() {
     } catch (err) {
       console.error('Failed to refresh logistics real-time slice:', err);
     }
-  }, [mode]);
+  }, [isAuthenticated, mode]);
 
   useEffect(() => {
-    fetchAllData();
-  }, [fetchAllData]);
+    if (isAuthenticated) {
+      void fetchAllData();
+    }
+  }, [isAuthenticated, fetchAllData]);
 
-  // Real-time WebSocket event pipeline with targeted state refresh
+  // Real-time WebSocket event pipeline (strictly gated on active authentication)
   const { connectionState, recentEvents } = useRealtimeEvents((ev) => {
     if (ev.mode !== mode) return;
     if (ev.event_type.startsWith('inventory.') || ev.event_type.startsWith('warehouse.')) {
-      refreshInventorySlice();
+      void refreshInventorySlice();
     } else if (
       ev.event_type.startsWith('dispatch.') ||
       ev.event_type.startsWith('allocation.') ||
@@ -326,46 +524,123 @@ export default function App() {
       ev.event_type.startsWith('route.') ||
       ev.event_type.startsWith('vehicle.')
     ) {
-      refreshLogisticsSlice();
+      void refreshLogisticsSlice();
     } else {
-      fetchAllData();
+      void fetchAllData();
     }
-  });
+  }, isAuthenticated);
 
-  // Persistent Offline Action Queue auto-sync lifecycle
+  // Persistent Offline Action Queue auto-sync lifecycle (strictly gated on authentication)
   const offlineSync = useOfflineSync(
     (result) => {
       if (result.syncedCount > 0) {
-        fetchAllData();
+        void fetchAllData();
       }
     },
-    connectionState
+    connectionState,
+    isAuthenticated
   );
 
-  const handleGoogleSignIn = async () => {
+  // Handle successful login/signup/Google auth completion
+  const handleAuthenticated = useCallback(
+    (user: AuthUserProfile, token: string | null, destination: string) => {
+      explicitSignOutRef.current = false;
+      if (token) {
+        setSessionToken(token);
+      }
+      setAuthUser(user);
+      setSessionNotice(null);
+      setAuthError(null);
+      broadcastAuthChange('SIGNED_IN');
+      navigateTo(sanitizeReturnPath(destination, '/dashboard'), { replace: true });
+      if (typeof window !== 'undefined') {
+        window.scrollTo({ top: 0 });
+      }
+    },
+    []
+  );
+
+  // Clean full logout: revoke server session, clear cookie, sign out Firebase, clear local state
+  const handleSignOut = useCallback(async () => {
+    explicitSignOutRef.current = true;
+    try {
+      await apiRequest('/auth/logout', { method: 'POST' });
+    } catch {
+      // Proceed with local cleanup even if server is unreachable
+    }
+    await signOutGoogle();
+    setSessionToken(null);
+    setAuthUser(null);
+    setAuthError(null);
+    setSessionNotice(null);
+    clearOperationalSnapshots();
+    broadcastAuthChange('SIGNED_OUT');
+    navigateTo('/login', { replace: true });
+  }, [clearOperationalSnapshots]);
+
+  // Opt-in Google Workspace scope authorization inside WorkspaceHubView
+  const handleConnectGoogleWorkspace = useCallback(async () => {
     setAuthError(null);
     try {
-      await signInWithGoogleWorkspace(true);
+      const { user, idToken } = await signInWithGoogleWorkspace(true);
+      if (!authUser) {
+        const res = await apiRequest<{
+          authenticated: boolean;
+          user: AuthUserProfile;
+          sessionToken?: string;
+        }>('/auth/firebase-exchange', {
+          method: 'POST',
+          body: { idToken },
+        });
+        await syncFirestoreUserProfile(user, res.user.role);
+        setSessionToken(res.sessionToken || null);
+        setAuthUser(res.user);
+        broadcastAuthChange('SIGNED_IN');
+      }
     } catch (err) {
-      setAuthError(err instanceof Error ? err.message : 'Google Sign-In cancelled or blocked.');
+      setAuthError(mapFirebaseAuthError(err));
     }
-  };
+  }, [authUser]);
 
-  const handleEnterCommand = useCallback((targetView?: string) => {
-    if (targetView) {
-      setActiveView(targetView);
-    }
-    setShowLanding(false);
-    if (typeof window !== 'undefined') {
-      window.location.hash = 'command';
-      window.scrollTo({ top: 0 });
-    }
+  // Server-enforced role perspective switching (Super Admin only)
+  const handleChangeRole = useCallback(async (nextRole: UserRole) => {
+    const res = await apiRequest<{ ok: boolean; user: AuthUserProfile }>('/auth/role', {
+      method: 'PATCH',
+      body: { role: nextRole },
+    });
+    setAuthUser(res.user);
+    broadcastAuthChange('ROLE_UPDATED');
   }, []);
 
-  const handleReturnLanding = useCallback(() => {
-    setShowLanding(true);
+  const handleEnterCommand = useCallback(
+    (targetView?: string) => {
+      const targetPath = buildDashboardPath(targetView);
+      if (isAuthenticated) {
+        navigateTo(targetPath);
+      } else {
+        navigateTo(buildLoginUrl(targetPath));
+      }
+      if (typeof window !== 'undefined') {
+        window.scrollTo({ top: 0 });
+      }
+    },
+    [isAuthenticated]
+  );
+
+  const handleOpenLogin = useCallback(() => {
+    if (isAuthenticated) {
+      navigateTo('/dashboard');
+    } else {
+      navigateTo('/login');
+    }
     if (typeof window !== 'undefined') {
-      window.location.hash = '';
+      window.scrollTo({ top: 0 });
+    }
+  }, [isAuthenticated]);
+
+  const handleReturnLanding = useCallback(() => {
+    navigateTo('/');
+    if (typeof window !== 'undefined') {
       window.scrollTo({ top: 0 });
     }
   }, []);
@@ -405,14 +680,15 @@ export default function App() {
     return [...navMatches, ...incMatches, ...whMatches].slice(0, 8);
   }, [searchQuery, incidents, warehouses]);
 
-  if (showLanding) {
+  // 1. Public Cinematic Homepage (loads immediately without waiting for protected data)
+  if (route.kind === 'landing') {
     return (
       <LandingView
         theme={theme}
         onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
         onEnterApp={handleEnterCommand}
-        onSignInGoogle={handleGoogleSignIn}
-        isSignedIn={Boolean(fbUser)}
+        onOpenLogin={handleOpenLogin}
+        isSignedIn={isAuthenticated}
         mode={mode}
         connectionState={connectionState}
         liveCounts={{
@@ -422,6 +698,70 @@ export default function App() {
           dispatches: dispatches.length,
         }}
       />
+    );
+  }
+
+  // 2. Auth Loading Guard — prevents dashboard flash before auth verification & prevents login flash while session restores
+  if (authLoading) {
+    return (
+      <div className="min-h-screen bg-[#070B14] text-[#F7F9FF] flex flex-col items-center justify-center p-6">
+        <div className="flex flex-col items-center gap-4 max-w-xs text-center">
+          <BrandMark size={40} />
+          <div className="flex items-center gap-2.5 text-sm font-medium text-[#CBD5E1]">
+            <Loader2 className="w-4 h-4 animate-spin text-[#7185FF]" />
+            <span>
+              {route.kind === 'auth-callback'
+                ? 'Completing authentication...'
+                : 'Verifying your secure session...'}
+            </span>
+          </div>
+          <p className="text-xs text-[#64748B]">RESQFLOW AI Command Access</p>
+        </div>
+      </div>
+    );
+  }
+
+  // 3. Dedicated Auth Routes (/login, /signup, /forgot-password, /reset-password, /auth/callback)
+  if (
+    route.kind === 'login' ||
+    route.kind === 'signup' ||
+    route.kind === 'forgot-password' ||
+    route.kind === 'reset-password' ||
+    route.kind === 'auth-callback'
+  ) {
+    // If already authenticated (except explicit /reset-password), redirect effect is running; show clean transition state
+    if (isAuthenticated && route.kind !== 'reset-password') {
+      return (
+        <div className="min-h-screen bg-[#070B14] text-[#F7F9FF] flex flex-col items-center justify-center p-6">
+          <div className="flex items-center gap-2.5 text-sm font-medium text-[#CBD5E1]">
+            <Loader2 className="w-4 h-4 animate-spin text-[#7185FF]" />
+            <span>Preparing your command center...</span>
+          </div>
+        </div>
+      );
+    }
+
+    return (
+      <AuthView
+        mode={route.kind}
+        nextPath={route.next}
+        resetToken={route.resetToken}
+        sessionNotice={sessionNotice}
+        onClearSessionNotice={() => setSessionNotice(null)}
+        onAuthenticated={handleAuthenticated}
+      />
+    );
+  }
+
+  // 4. Protected Dashboard Guard (never render workspace until authenticated)
+  if (!isAuthenticated || !authUser) {
+    return (
+      <div className="min-h-screen bg-[#070B14] text-[#F7F9FF] flex flex-col items-center justify-center p-6">
+        <div className="flex items-center gap-2.5 text-sm font-medium text-[#CBD5E1]">
+          <Loader2 className="w-4 h-4 animate-spin text-[#7185FF]" />
+          <span>Redirecting to sign in...</span>
+        </div>
+      </div>
     );
   }
 
@@ -565,7 +905,7 @@ export default function App() {
                     : 'text-[var(--rf-text-muted)]'
                 }
               >
-                {hasWorkspaceToken ? 'Connected' : 'Not signed in'}
+                {hasWorkspaceToken ? 'Connected' : 'Optional'}
               </span>
             </div>
           </div>
@@ -793,33 +1133,25 @@ export default function App() {
                 )}
               </button>
 
-              {fbUser ? (
-                <div className="flex items-center gap-2 pl-2 border-l border-[var(--rf-border-default)]">
-                  <div className="hidden md:block text-right">
-                    <div className="text-xs font-semibold text-[var(--rf-text-primary)] leading-tight">
-                      {fbUser.displayName || 'Responder'}
-                    </div>
-                    <div className="text-[11px] text-[var(--rf-text-muted)] truncate max-w-[140px]">
-                      {fbUser.email}
-                    </div>
+              <div className="flex items-center gap-2 pl-2 border-l border-[var(--rf-border-default)]">
+                <div className="hidden md:block text-right">
+                  <div className="text-xs font-semibold text-[var(--rf-text-primary)] leading-tight">
+                    {authUser.name}
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => signOutGoogle()}
-                    className="w-9 h-9 inline-flex items-center justify-center rounded-[10px] border border-[var(--rf-border-default)] bg-[var(--rf-surface-elevated)] text-[var(--rf-text-muted)] hover:text-[#E5465D] dark:hover:text-[#FF5C70] transition-colors"
-                    title="Sign out"
-                    aria-label="Sign out"
-                  >
-                    <LogOut className="w-4 h-4" />
-                  </button>
+                  <div className="text-[11px] text-[var(--rf-text-muted)] truncate max-w-[150px]">
+                    {authUser.email}
+                  </div>
                 </div>
-              ) : (
-                <button type="button" onClick={handleGoogleSignIn} className="gsi-material-button">
-                  <div className="gsi-material-button-content-wrapper">
-                    <span className="gsi-material-button-contents">Sign in</span>
-                  </div>
+                <button
+                  type="button"
+                  onClick={() => void handleSignOut()}
+                  className="w-9 h-9 inline-flex items-center justify-center rounded-[10px] border border-[var(--rf-border-default)] bg-[var(--rf-surface-elevated)] text-[var(--rf-text-muted)] hover:text-[#E5465D] dark:hover:text-[#FF5C70] transition-colors"
+                  title="Sign out"
+                  aria-label="Sign out"
+                >
+                  <LogOut className="w-4 h-4" />
                 </button>
-              )}
+              </div>
             </div>
           </header>
 
@@ -951,9 +1283,9 @@ export default function App() {
             )}
             {activeView === 'workspace' && (
               <WorkspaceHubView
-                firebaseUid={fbUser?.uid || null}
+                firebaseUid={fbUser?.uid || authUser.firebaseUid || null}
                 hasWorkspaceToken={hasWorkspaceToken}
-                onSignInGoogle={handleGoogleSignIn}
+                onSignInGoogle={handleConnectGoogleWorkspace}
                 incidents={incidents}
                 requests={requests}
                 inventory={inventory}
@@ -980,7 +1312,9 @@ export default function App() {
                 mode={mode}
                 initialSection={activeView}
                 currentRole={role}
-                onChangeRole={setRole}
+                baseRole={authUser.baseRole}
+                userProvider={authUser.provider}
+                onChangeRole={handleChangeRole}
                 onChangeMode={setMode}
                 theme={theme}
                 onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}

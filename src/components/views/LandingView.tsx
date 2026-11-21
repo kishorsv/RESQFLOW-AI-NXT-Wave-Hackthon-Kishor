@@ -21,6 +21,7 @@ interface LandingViewProps {
   theme: 'dark' | 'light';
   onToggleTheme: () => void;
   onEnterApp: (targetView?: string) => void;
+  onOpenLogin: () => void;
   onSignInGoogle?: () => Promise<void> | void;
   isSignedIn?: boolean;
   mode: DataMode;
@@ -76,7 +77,7 @@ const NAV_LINKS = [
 
 export const LandingView: React.FC<LandingViewProps> = ({
   onEnterApp,
-  onSignInGoogle,
+  onOpenLogin,
   isSignedIn = false,
 }) => {
   const [scrolled, setScrolled] = useState(false);
@@ -98,19 +99,12 @@ export const LandingView: React.FC<LandingViewProps> = ({
     };
   }, []);
 
-  const handleSignIn = async () => {
+  const handleSignIn = () => {
     if (isSignedIn) {
       onEnterApp('overview');
       return;
     }
-    if (onSignInGoogle) {
-      try {
-        await onSignInGoogle();
-      } catch {
-        // User may dismiss popup; allow continuing cleanly into platform
-      }
-    }
-    onEnterApp('overview');
+    onOpenLogin();
   };
 
   return (

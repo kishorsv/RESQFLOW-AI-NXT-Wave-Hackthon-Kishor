@@ -24,6 +24,7 @@ import type {
   Allocation,
   AppNotification,
   AuditLog,
+  AuthProviderType,
   DataMode,
   DeliveryConfirmation,
   Dispatch,
@@ -47,10 +48,48 @@ import type {
   StockReservation,
   StructuredAIAgentOutput,
   SystemEvent,
+  UserRole,
   Vehicle,
   Warehouse,
   WeatherObservation,
 } from '../src/shared/types.ts';
+
+export interface AuthUserRecord {
+  id: string;
+  uid: string;
+  email: string;
+  name: string;
+  role: UserRole;
+  baseRole: UserRole;
+  orgId: string;
+  provider: AuthProviderType;
+  emailVerified: boolean;
+  firebaseUid: string | null;
+  passwordHash: string | null;
+  passwordSalt: string | null;
+  createdAt: string;
+  updatedAt: string;
+  lastLoginAt: string;
+}
+
+export interface AuthSessionRecord {
+  id: string;
+  tokenHash: string;
+  userId: string;
+  createdAt: string;
+  expiresAt: string;
+  lastSeenAt: string;
+  userAgent: string;
+}
+
+export interface PasswordResetRecord {
+  id: string;
+  userId: string;
+  tokenHash: string;
+  createdAt: string;
+  expiresAt: string;
+  usedAt: string | null;
+}
 
 export interface RiskWeightConfig {
   severity: number;
@@ -151,6 +190,9 @@ export interface StoreState {
     alertCooldownMinutes: number;
   };
   offlineIdempotency: Record<string, OfflineIdempotencyRecord>;
+  authUsers: AuthUserRecord[];
+  authSessions: AuthSessionRecord[];
+  passwordResets: PasswordResetRecord[];
 }
 
 export interface OfflineIdempotencyRecord {
@@ -1562,6 +1604,9 @@ function createInitialState(): StoreState {
       alertCooldownMinutes: 15,
     },
     offlineIdempotency: {},
+    authUsers: [],
+    authSessions: [],
+    passwordResets: [],
   };
 }
 
@@ -1654,6 +1699,15 @@ class PersistentStore {
           }
           if (typeof parsed.settings.alertCooldownMinutes !== 'number') {
             parsed.settings.alertCooldownMinutes = 15;
+          }
+          if (!Array.isArray(parsed.authUsers)) {
+            parsed.authUsers = [];
+          }
+          if (!Array.isArray(parsed.authSessions)) {
+            parsed.authSessions = [];
+          }
+          if (!Array.isArray(parsed.passwordResets)) {
+            parsed.passwordResets = [];
           }
           return parsed;
         }

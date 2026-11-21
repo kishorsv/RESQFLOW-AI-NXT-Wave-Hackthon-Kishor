@@ -1,27 +1,20 @@
 import type { NextFunction, Request, Response } from 'express';
 import type { UserRole } from '../src/shared/types.ts';
+import { resolveSessionFromRequest } from './auth.ts';
 
 export interface RequestActor {
   uid: string;
+  userId?: string;
   name: string;
   email: string;
   role: UserRole;
+  baseRole?: UserRole;
   orgId: string;
 }
 
 export interface AuthedRequest extends Request {
   actor?: RequestActor;
 }
-
-const VALID_ROLES: UserRole[] = [
-  'super_admin',
-  'emergency_commander',
-  'logistics_manager',
-  'warehouse_operator',
-  'field_responder',
-  'analyst',
-  'citizen_reporter',
-];
 
 export const PERMISSIONS: Record<string, UserRole[]> = {
   'incident:create': ['super_admin', 'emergency_commander', 'logistics_manager', 'field_responder', 'citizen_reporter'],
@@ -69,29 +62,53 @@ export const PERMISSIONS: Record<string, UserRole[]> = {
   'admin:reset_demo': ['super_admin', 'emergency_commander'],
 };
 
+/**
+ * Populates req.actor strictly from a cryptographically verified server session
+ * (HttpOnly session cookie or Bearer session token). Client-supplied x-resqflow-*
+ * identity/role headers are never trusted.
+ */
 export function attachActor(req: AuthedRequest, _res: Response, next: NextFunction) {
-  const rawRole = String(req.header('x-resqflow-role') || 'emergency_commander') as UserRole;
-  const role: UserRole = VALID_ROLES.includes(rawRole) ? rawRole : 'emergency_commander';
-  req.actor = {
-    uid: String(req.header('x-resqflow-uid') || 'cmd-local-01').slice(0, 128),
-    name: String(req.header('x-resqflow-name') || 'Command Operator').slice(0, 120),
-    email: String(req.header('x-resqflow-email') || 'operator@resqflow.local').slice(0, 254),
-    role,
-    orgId: String(req.header('x-resqflow-org') || 'org-central-cmd').slice(0, 128),
-  };
+  const resolved = resolveSessionFromRequest(req);
+  if (resolved) {
+    req.actor = {
+      uid: resolved.user.uid,
+      userId: resolved.user.id,
+      name: resolved.user.name,
+      email: resolved.user.email,
+      role: resolved.user.role,
+      baseRole: resolved.user.baseRole,
+      orgId: resolved.user.orgId,
+    };
+  } else {
+    req.actor = undefined;
+  }
   next();
+}
+
+export function requireAuth(req: AuthedRequest, res: Response, next: NextFunction) {
+  if (!req.actor) {
+    return res.status(401).json({
+      error: 'Authentication required. Please sign in to access RESQFLOW AI.',
+      code: 'AUTH_REQUIRED',
+    });
+  }
+  return next();
 }
 
 export function requirePermission(permission: keyof typeof PERMISSIONS) {
   return (req: AuthedRequest, res: Response, next: NextFunction) => {
     const actor = req.actor;
     if (!actor) {
-      return res.status(401).json({ error: 'Authentication context missing.' });
+      return res.status(401).json({
+        error: 'Authentication required. Please sign in to continue.',
+        code: 'AUTH_REQUIRED',
+      });
     }
     const allowed = PERMISSIONS[permission] || [];
     if (!allowed.includes(actor.role)) {
       return res.status(403).json({
         error: `Forbidden: Role '${actor.role}' is not authorized for '${permission}'.`,
+        code: 'FORBIDDEN',
         requiredRoles: allowed,
       });
     }

@@ -41,12 +41,13 @@ registerRoute(
   })
 );
 
-// Cache GET /api/v1/* operational reads with NetworkFirst fallback
+// Cache GET /api/v1/* operational reads with NetworkFirst fallback (never cache /api/v1/auth/*)
 registerRoute(
   ({ url, request }) =>
     request.method === 'GET' &&
     url.origin === self.location.origin &&
     url.pathname.startsWith('/api/v1/') &&
+    !url.pathname.startsWith('/api/v1/auth/') &&
     !url.pathname.startsWith('/api/v1/analytics/export'),
   new NetworkFirst({
     cacheName: 'resqflow-api-reads',
@@ -64,7 +65,8 @@ function isQueueableMutation(url: URL, method: string): boolean {
   if (!MUTATING_METHODS.has(method.toUpperCase())) return false;
   if (url.origin !== self.location.origin) return false;
   if (!url.pathname.startsWith('/api/v1/')) return false;
-  // Do not queue live AI inference calls or batch sync calls themselves
+  // Never queue authentication, live AI inference, or sync calls
+  if (url.pathname.startsWith('/api/v1/auth/')) return false;
   if (url.pathname.startsWith('/api/v1/ai/')) return false;
   if (url.pathname.startsWith('/api/v1/sync/')) return false;
   return true;

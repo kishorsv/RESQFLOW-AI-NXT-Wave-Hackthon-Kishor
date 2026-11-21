@@ -1844,3 +1844,22 @@ export interface AICoordinationAnalytics {
   provider_health: AIProviderStatus;
 }
 
+export type AuthProviderType = 'password' | 'google' | 'both';
+
+export interface AuthUserProfile {
+  id: string;
+  uid: string;
+  email: string;
+  name: string;
+  role: UserRole;
+  baseRole: UserRole;
+  orgId: string;
+  provider: AuthProviderType;
+  emailVerified: boolean;
+  firebaseUid?: string | null;
+  createdAt: string;
+  updatedAt: string;
+  lastLoginAt: string;
+}
+
+

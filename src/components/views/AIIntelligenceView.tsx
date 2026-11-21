@@ -11,7 +11,7 @@ import {
   Upload,
   Volume2,
 } from 'lucide-react';
-import { apiRequest } from '../../lib/api';
+import { apiRequest, getSessionToken } from '../../lib/api';
 import type { DataMode, Incident } from '../../shared/types';
 
 interface AIIntelligenceViewProps {
@@ -160,7 +160,9 @@ export const AIIntelligenceView: React.FC<AIIntelligenceViewProps> = ({ mode, in
       nextStartTimeRef.current = outCtx.currentTime;
 
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const ws = new WebSocket(`${proto}//${window.location.host}/ws/live-voice`);
+      const tok = getSessionToken();
+      const qs = tok ? `?sessionToken=${encodeURIComponent(tok)}` : '';
+      const ws = new WebSocket(`${proto}//${window.location.host}/ws/live-voice${qs}`);
       liveWsRef.current = ws;
 
       ws.onopen = () => {
