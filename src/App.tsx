@@ -411,6 +411,8 @@ export default function App() {
         theme={theme}
         onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
         onEnterApp={handleEnterCommand}
+        onSignInGoogle={handleGoogleSignIn}
+        isSignedIn={Boolean(fbUser)}
         mode={mode}
         connectionState={connectionState}
         liveCounts={{

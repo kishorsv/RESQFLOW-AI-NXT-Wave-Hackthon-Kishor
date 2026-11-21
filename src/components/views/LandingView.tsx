@@ -1,32 +1,28 @@
 import React, { useEffect, useState } from 'react';
 import {
-  Activity,
+  ArrowDown,
   ArrowRight,
-  Bot,
-  Box,
-  CheckCircle2,
-  CloudRain,
-  Compass,
-  Gauge,
-  MapPin,
-  Moon,
-  Radio,
-  Route as RouteIcon,
+  Menu,
   Shield,
-  ShieldAlert,
-  ShieldCheck,
-  Sparkles,
-  Sun,
-  Truck,
-  Warehouse,
+  X,
 } from 'lucide-react';
 import { BrandMark } from '../ui/BrandMark';
+import { CinematicImage } from '../landing/CinematicImage';
+import { CURATED_GALLERY_ITEMS } from '../landing/imageCatalog';
+import {
+  ClosingNetworkBackdrop,
+  FragmentedToCoordinatedVisual,
+  MultiAgentNetworkVisual,
+} from '../landing/NetworkVisuals';
+import { ScrollReveal } from '../landing/ScrollReveal';
 import type { DataMode } from '../../shared/types';
 
 interface LandingViewProps {
   theme: 'dark' | 'light';
   onToggleTheme: () => void;
   onEnterApp: (targetView?: string) => void;
+  onSignInGoogle?: () => Promise<void> | void;
+  isSignedIn?: boolean;
   mode: DataMode;
   connectionState: string;
   liveCounts: {
@@ -37,1183 +33,919 @@ interface LandingViewProps {
   };
 }
 
-interface WorkflowStage {
-  id: string;
-  step: string;
-  title: string;
-  shortDesc: string;
-  detail: string;
-  targetView: string;
-  targetLabel: string;
-  icon: React.FC<{ className?: string }>;
-}
-
-const WORKFLOW_STAGES: WorkflowStage[] = [
+const PROBLEM_POINTS = [
   {
-    id: 'detection',
-    step: '01',
-    title: 'Incident Detection',
-    shortDesc: 'Verified intake & spatial deduplication',
-    detail:
-      'Ingest field responder, agency, and public reports with coordinate validation, proximity duplicate scoring, and commander verification.',
-    targetView: 'incidents',
-    targetLabel: 'Open Incidents',
-    icon: ShieldAlert,
+    index: '01.',
+    title: 'Critical information is fragmented',
+    detail: 'Field calls, hazard advisories, and community requests arrive across disconnected tools with no single source of truth.',
   },
   {
-    id: 'risk',
-    step: '02',
-    title: 'Risk Intelligence',
-    shortDesc: 'Deterministic 0–100 multi-factor scoring',
-    detail:
-      'Compute reproducible severity, exposure, vulnerability, and environmental risk scores with immutable assessment history and change deltas.',
-    targetView: 'risk',
-    targetLabel: 'Open Risk Intel',
-    icon: Gauge,
+    index: '02.',
+    title: 'Emergency conditions evolve rapidly',
+    detail: 'Rising floodwaters, road washouts, and storm surges outpace static spreadsheets and manual status checks.',
   },
   {
-    id: 'environment',
-    step: '03',
-    title: 'Environmental Assessment',
-    shortDesc: 'Live Open-Meteo telemetry & hazard indices',
-    detail:
-      'Attach real rainfall, wind gusts, heat stress, and storm forecasts directly to active incidents with honest degradation if telemetry drops.',
-    targetView: 'risk',
-    targetLabel: 'Inspect Weather',
-    icon: CloudRain,
+    index: '03.',
+    title: 'Relief resources are difficult to track',
+    detail: 'Water, medical kits, shelter gear, and transport assets sit dispersed across regional hubs without unified visibility.',
   },
   {
-    id: 'resources',
-    step: '04',
-    title: 'Resource Intelligence',
-    shortDesc: 'Atomic warehouse stock ledger & expiry control',
-    detail:
-      'Track on-hand, reserved, in-transit, and expiring batches across every depot with concurrency-safe stock reservations and zero negative stock.',
-    targetView: 'inventory',
-    targetLabel: 'Open Inventory',
-    icon: Box,
+    index: '04.',
+    title: 'Supply shortages remain hidden',
+    detail: 'Reserved stock, damaged lots, and expiring medical batches mask true availability until dispatch teams attempt to load.',
   },
   {
-    id: 'allocation',
-    step: '05',
-    title: 'Smart Allocation',
-    shortDesc: '13-factor matching with fairness aging',
-    detail:
-      'Rank competing humanitarian requests transparently, split multi-warehouse fulfillment automatically, and flag shortages without guessing.',
-    targetView: 'allocations',
-    targetLabel: 'Open Allocation',
-    icon: Sparkles,
-  },
-  {
-    id: 'routing',
-    step: '06',
-    title: 'Route Planning',
-    shortDesc: 'Hazard-aware corridors & road risk scoring',
-    detail:
-      'Evaluate routes against verified road closures, floods, landslides, and bridge damage before committing fleet vehicles to a corridor.',
-    targetView: 'routes',
-    targetLabel: 'Open Route Planner',
-    icon: RouteIcon,
-  },
-  {
-    id: 'dispatch',
-    step: '07',
-    title: 'Dispatch',
-    shortDesc: 'Human-approved convoys & live reconciliation',
-    detail:
-      'Enforce strict dispatch state transitions, fleet capacity validation, driver availability locks, and atomic delivery stock reconciliation.',
-    targetView: 'dispatches',
-    targetLabel: 'Open Dispatches',
-    icon: Truck,
-  },
-  {
-    id: 'monitoring',
-    step: '08',
-    title: 'Monitoring',
-    shortDesc: 'Real-time WebSocket stream & AI oversight',
-    detail:
-      'Track live domain events, proactive risk triggers, and multi-agent reassessment plans—always keeping final execution under human control.',
-    targetView: 'ai-command',
-    targetLabel: 'Open AI Command',
-    icon: Activity,
-  },
-];
-
-const CAPABILITIES = [
-  {
-    icon: Radio,
-    title: 'Real-Time Intelligence',
-    description: 'Live incident intake, geospatial tracking, and instant WebSocket synchronization across command teams.',
-  },
-  {
-    icon: Gauge,
-    title: 'Risk-Aware Decision Support',
-    description: 'Deterministic hazard scoring paired with live environmental telemetry and full evidence traceability.',
-  },
-  {
-    icon: Warehouse,
-    title: 'Resource Coordination',
-    description: 'Atomic warehouse ledgers, batch expiry monitoring, and concurrency-safe emergency stock reservations.',
-  },
-  {
-    icon: RouteIcon,
-    title: 'Intelligent Logistics',
-    description: 'Multi-warehouse split allocation, road-hazard route evaluation, fleet readiness, and verified deliveries.',
-  },
-  {
-    icon: ShieldCheck,
-    title: 'Human-Controlled Response',
-    description: 'Eight read-only AI specialist agents synthesize response plans that strictly require commander approval.',
-  },
-];
-
-const PROBLEMS = [
-  {
-    num: '01.',
-    title: 'Information arrives fragmented',
-    body: 'Field reports, weather advisories, and shelter needs land in disconnected channels while commanders need one verified operational picture.',
-  },
-  {
-    num: '02.',
-    title: 'Risks evolve faster than manual coordination',
-    body: 'Flash floods, bridge washouts, and surges in displaced populations can invalidate a static spreadsheet plan within minutes.',
-  },
-  {
-    num: '03.',
-    title: 'Resources are scattered across locations',
-    body: 'Without a single real-time stock ledger, critical food, water, and medical kits sit idle in one depot while another runs dry.',
-  },
-  {
-    num: '04.',
-    title: 'Supply shortages stay hidden until dispatch fails',
-    body: 'Reserved stock, damaged lots, and expiring medical batches obscure true available capacity until vehicles are already waiting to load.',
-  },
-  {
-    num: '05.',
+    index: '05.',
     title: 'Routes become unsafe without warning',
-    body: 'Dispatching heavy relief trucks across flooded bridges or landslide corridors puts responders and life-saving cargo at risk.',
+    detail: 'Blocked bridges, landslides, and flooded corridors turn routine deliveries into hazardous delays.',
   },
   {
-    num: '06.',
-    title: 'Decisions lack verifiable accountability',
-    body: 'High-stakes emergency response requires clear separation between verified facts, calculated scores, and AI recommendations.',
+    index: '06.',
+    title: 'Multiple agencies struggle to coordinate',
+    detail: 'Without shared evidence and human-approved plans, parallel responders risk duplicating effort while vulnerable sites wait.',
   },
+];
+
+const NAV_LINKS = [
+  { href: '#home', label: 'Home' },
+  { href: '#mission', label: 'Our Mission' },
+  { href: '#intelligence', label: 'Intelligence' },
+  { href: '#platform', label: 'Platform' },
+  { href: '#impact', label: 'Impact' },
 ];
 
 export const LandingView: React.FC<LandingViewProps> = ({
-  theme,
-  onToggleTheme,
   onEnterApp,
-  mode,
-  connectionState,
-  liveCounts,
+  onSignInGoogle,
+  isSignedIn = false,
 }) => {
-  const [activeStageIdx, setActiveStageIdx] = useState(0);
-  const [stagePaused, setStagePaused] = useState(false);
+  const [scrolled, setScrolled] = useState(false);
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
 
-  // Gentle auto-advance on the 8-stage connected workflow unless paused or reduced-motion
   useEffect(() => {
-    if (stagePaused) return;
-    if (typeof window !== 'undefined' && window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+    const onScroll = () => {
+      setScrolled(window.scrollY > 28);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setMobileNavOpen(false);
+    };
+    onScroll();
+    window.addEventListener('scroll', onScroll, { passive: true });
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('scroll', onScroll);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, []);
+
+  const handleSignIn = async () => {
+    if (isSignedIn) {
+      onEnterApp('overview');
       return;
     }
-    const timer = window.setInterval(() => {
-      setActiveStageIdx((prev) => (prev + 1) % WORKFLOW_STAGES.length);
-    }, 4200);
-    return () => window.clearInterval(timer);
-  }, [stagePaused]);
-
-  const activeStage = WORKFLOW_STAGES[activeStageIdx];
+    if (onSignInGoogle) {
+      try {
+        await onSignInGoogle();
+      } catch {
+        // User may dismiss popup; allow continuing cleanly into platform
+      }
+    }
+    onEnterApp('overview');
+  };
 
   return (
-    <div className="min-h-screen bg-[var(--rf-bg-primary)] text-[var(--rf-text-primary)] flex flex-col">
+    <div className="min-h-screen bg-[#070B14] text-[#F7F9FF] selection:bg-[#7185FF]/30 selection:text-white overflow-x-clip">
       {/* =====================================================================
-          CLEAN 3-ZONE TOP NAVIGATION BAR
+          FLOATING CINEMATIC TOP NAVIGATION
          ===================================================================== */}
-      <header className="sticky top-0 z-40 h-[68px] border-b border-[var(--rf-border-default)] bg-[var(--rf-bg-topbar)] backdrop-blur-md">
-        <div className="max-w-[1320px] h-full mx-auto px-5 sm:px-8 flex items-center justify-between gap-8">
-          {/* Zone 1: Single-line Brand Wordmark */}
-          <button
-            type="button"
-            onClick={() => window.scrollTo({ top: 0, behavior: 'smooth' })}
-            className="flex items-center gap-2.5 whitespace-nowrap shrink-0 text-left group"
+      <header
+        className={`fixed top-0 inset-x-0 z-50 h-[72px] transition-all duration-300 ${
+          scrolled
+            ? 'bg-[#070B14]/82 backdrop-blur-xl border-b border-white/10 shadow-[0_8px_32px_rgba(0,0,0,0.45)]'
+            : 'bg-gradient-to-b from-[#070B14]/75 to-transparent border-b border-transparent'
+        }`}
+      >
+        <div className="max-w-[1360px] h-full mx-auto px-5 sm:px-8 flex items-center justify-between gap-8">
+          {/* Zone 1: Brand Wordmark */}
+          <a
+            href="#home"
+            className="flex items-center gap-2.5 whitespace-nowrap shrink-0"
           >
             <BrandMark size={30} />
-            <span className="font-[var(--font-display)] text-[17px] font-bold tracking-tight text-[var(--rf-text-primary)]">
+            <span className="font-[var(--font-display)] text-[17px] font-bold tracking-tight text-[#F7F9FF]">
               RESQFLOW AI
             </span>
-          </button>
+          </a>
 
-          {/* Zone 2: 4 Concise Single-Line Nav Links */}
+          {/* Zone 2: 5 Single-Line Navigation Links */}
           <nav
-            aria-label="Primary landing navigation"
-            className="hidden md:flex items-center gap-7 text-[13.5px] font-medium text-[var(--rf-text-muted)]"
+            aria-label="Homepage navigation"
+            className="hidden lg:flex items-center gap-7 text-[13.5px] font-medium text-[#CBD5E1]"
           >
-            <a
-              href="#capabilities"
-              className="hover:text-[var(--rf-text-primary)] transition-colors whitespace-nowrap shrink-0 py-1 border-b border-transparent hover:border-[var(--rf-brand)]"
-            >
-              Capabilities
-            </a>
-            <a
-              href="#workflow"
-              className="hover:text-[var(--rf-text-primary)] transition-colors whitespace-nowrap shrink-0 py-1 border-b border-transparent hover:border-[var(--rf-brand)]"
-            >
-              Workflow
-            </a>
-            <a
-              href="#platform"
-              className="hover:text-[var(--rf-text-primary)] transition-colors whitespace-nowrap shrink-0 py-1 border-b border-transparent hover:border-[var(--rf-brand)]"
-            >
-              Platform
-            </a>
-            <a
-              href="#multi-agent"
-              className="hover:text-[var(--rf-text-primary)] transition-colors whitespace-nowrap shrink-0 py-1 border-b border-transparent hover:border-[var(--rf-brand)]"
-            >
-              Multi-Agent AI
-            </a>
+            {NAV_LINKS.map((item) => (
+              <a
+                key={item.href}
+                href={item.href}
+                className="py-1 whitespace-nowrap shrink-0 hover:text-white border-b border-transparent hover:border-[#7185FF] transition-colors"
+              >
+                {item.label}
+              </a>
+            ))}
           </nav>
 
-          {/* Zone 3: 1 Primary Action */}
-          <div className="flex items-center shrink-0">
+          {/* Zone 3: Sign In + Launch Platform */}
+          <div className="hidden md:flex items-center gap-4 shrink-0">
+            <button
+              type="button"
+              onClick={handleSignIn}
+              className="text-[13.5px] font-medium text-[#CBD5E1] hover:text-white transition-colors whitespace-nowrap px-2 py-1.5"
+            >
+              {isSignedIn ? 'Account' : 'Sign In'}
+            </button>
             <button
               type="button"
               onClick={() => onEnterApp('overview')}
-              className="rf-btn-primary text-[13.5px] px-4 sm:px-5 group"
+              className="inline-flex items-center gap-2 h-10 px-4.5 rounded-[10px] bg-[#7185FF] hover:bg-[#8294FF] text-white text-[13.5px] font-semibold transition-all duration-200 shadow-[0_0_24px_rgba(113,133,255,0.28)] whitespace-nowrap group"
             >
-              <span>Open Command Center</span>
+              <span>Launch Platform</span>
               <ArrowRight className="w-4 h-4 transition-transform duration-200 group-hover:translate-x-0.5" />
             </button>
           </div>
+
+          {/* Mobile Hamburger Trigger */}
+          <button
+            type="button"
+            onClick={() => setMobileNavOpen((o) => !o)}
+            className="lg:hidden inline-flex items-center justify-center w-10 h-10 rounded-[10px] border border-white/15 bg-[#0B1220]/70 text-[#F7F9FF]"
+            aria-label={mobileNavOpen ? 'Close navigation menu' : 'Open navigation menu'}
+          >
+            {mobileNavOpen ? <X className="w-5 h-5" /> : <Menu className="w-5 h-5" />}
+          </button>
         </div>
+
+        {/* Smooth Mobile Drawer */}
+        {mobileNavOpen && (
+          <div className="lg:hidden border-b border-white/10 bg-[#070B14]/95 backdrop-blur-xl px-5 py-6 space-y-5 rf-animate-in">
+            <nav className="flex flex-col gap-3 text-sm font-medium text-[#CBD5E1]">
+              {NAV_LINKS.map((item) => (
+                <a
+                  key={item.href}
+                  href={item.href}
+                  onClick={() => setMobileNavOpen(false)}
+                  className="py-2 border-b border-white/5 hover:text-white"
+                >
+                  {item.label}
+                </a>
+              ))}
+            </nav>
+            <div className="flex flex-col sm:flex-row gap-3 pt-1">
+              <button
+                type="button"
+                onClick={() => {
+                  setMobileNavOpen(false);
+                  void handleSignIn();
+                }}
+                className="h-11 px-4 rounded-[10px] border border-white/15 bg-[#111A2A] text-sm font-medium text-[#F7F9FF]"
+              >
+                {isSignedIn ? 'Open Workspace' : 'Sign In'}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setMobileNavOpen(false);
+                  onEnterApp('overview');
+                }}
+                className="h-11 px-5 rounded-[10px] bg-[#7185FF] hover:bg-[#8294FF] text-sm font-semibold text-white inline-flex items-center justify-center gap-2"
+              >
+                <span>Launch Platform</span>
+                <ArrowRight className="w-4 h-4" />
+              </button>
+            </div>
+          </div>
+        )}
       </header>
 
-      <main className="flex-1">
+      <main>
         {/* ===================================================================
-            SECTION 1 — CINEMATIC HERO
+            SECTION 1 — FULL-SCREEN CINEMATIC HERO (100svh)
            =================================================================== */}
-        <section className="relative overflow-hidden min-h-[calc(92svh-68px)] flex items-center py-14 sm:py-20 lg:py-24 border-b border-[var(--rf-border-default)]">
-          {/* Layered Midnight Atmosphere */}
-          <div className="pointer-events-none absolute inset-0 rf-hero-grid opacity-70" aria-hidden="true" />
-          <div
-            className="pointer-events-none absolute -top-28 -left-24 w-[520px] h-[520px] rounded-full rf-ambient-orb"
-            style={{
-              background:
-                theme === 'dark'
-                  ? 'radial-gradient(circle, rgba(109,124,255,0.18) 0%, rgba(109,124,255,0) 70%)'
-                  : 'radial-gradient(circle, rgba(88,105,232,0.12) 0%, rgba(88,105,232,0) 70%)',
-            }}
-            aria-hidden="true"
-          />
-          <div
-            className="pointer-events-none absolute bottom-[-120px] right-[-80px] w-[560px] h-[560px] rounded-full rf-ambient-orb"
-            style={{
-              animationDelay: '4s',
-              background:
-                theme === 'dark'
-                  ? 'radial-gradient(circle, rgba(53,200,245,0.14) 0%, rgba(53,200,245,0) 70%)'
-                  : 'radial-gradient(circle, rgba(8,159,203,0.10) 0%, rgba(8,159,203,0) 70%)',
-            }}
-            aria-hidden="true"
-          />
+        <section
+          id="home"
+          className="relative min-h-[100svh] flex flex-col justify-between pt-28 pb-10 sm:pb-12 overflow-hidden"
+        >
+          {/* Full-Bleed High-Resolution Disaster Response Backdrop */}
+          <div className="absolute inset-0 z-0">
+            <CinematicImage
+              theme="hero"
+              priority
+              kenBurns
+              scrim="hero"
+              className="w-full h-full"
+            />
+            {/* Secondary directional reading scrim for crisp WCAG AA contrast */}
+            <div
+              className="pointer-events-none absolute inset-0 bg-gradient-to-r from-[#070B14]/90 via-[#070B14]/55 to-[#070B14]/35"
+              aria-hidden="true"
+            />
+            {/* Ambient Indigo & Ice-Cyan Atmospheric Illumination */}
+            <div
+              className="pointer-events-none absolute -top-24 left-[12%] w-[560px] h-[560px] rounded-full rf-ambient-orb"
+              style={{
+                background:
+                  'radial-gradient(circle, rgba(113,133,255,0.22) 0%, rgba(113,133,255,0) 68%)',
+              }}
+              aria-hidden="true"
+            />
+            <div
+              className="pointer-events-none absolute bottom-[-80px] right-[8%] w-[520px] h-[520px] rounded-full rf-ambient-orb"
+              style={{
+                animationDelay: '4s',
+                background:
+                  'radial-gradient(circle, rgba(53,200,245,0.16) 0%, rgba(53,200,245,0) 70%)',
+              }}
+              aria-hidden="true"
+            />
+            {/* Subtle Coordinate Grid & Minimal Network Light Lines */}
+            <div className="pointer-events-none absolute inset-0 rf-hero-grid opacity-35" aria-hidden="true" />
+            <svg
+              viewBox="0 0 1440 820"
+              preserveAspectRatio="xMidYMid slice"
+              className="pointer-events-none absolute inset-0 w-full h-full opacity-45"
+              aria-hidden="true"
+            >
+              <path
+                d="M 120 620 Q 540 420, 960 470 T 1380 260"
+                fill="none"
+                stroke="#35C8F5"
+                strokeOpacity="0.4"
+                strokeWidth="1.2"
+                className="rf-route-dash"
+              />
+              <circle cx="960" cy="470" r="3.5" fill="#35C8F5" />
+              <circle cx="1220" cy="342" r="3" fill="#7185FF" />
+              <circle cx="1320" cy="288" r="3.5" fill="#FF5C70" />
+            </svg>
+          </div>
 
-          <div className="relative z-10 max-w-[1320px] w-full mx-auto px-5 sm:px-8 grid lg:grid-cols-12 gap-12 lg:gap-10 items-center">
-            {/* Left Copy Column */}
-            <div className="lg:col-span-6 space-y-7 rf-animate-in">
-              <div className="flex items-center justify-between gap-4">
-                <p className="text-xs sm:text-[13px] font-semibold tracking-[0.14em] uppercase text-[#5869E8] dark:text-[#35C8F5]">
-                  Intelligence for a world in crisis
-                </p>
-                <button
-                  type="button"
-                  onClick={onToggleTheme}
-                  className="inline-flex items-center gap-1.5 text-xs font-medium text-[var(--rf-text-muted)] hover:text-[var(--rf-text-primary)] px-2.5 py-1.5 rounded-lg border border-[var(--rf-border-default)] bg-[var(--rf-surface-elevated)] transition-colors"
-                  aria-label="Toggle Light and Dark theme"
-                >
-                  {theme === 'dark' ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
-                  <span>{theme === 'dark' ? 'Light' : 'Dark'}</span>
-                </button>
-              </div>
+          {/* Center-Left Hero Editorial Content */}
+          <div className="relative z-10 max-w-[1360px] w-full mx-auto px-5 sm:px-8 my-auto py-12 sm:py-16">
+            <div className="max-w-4xl space-y-7 rf-animate-in">
+              <p className="text-xs sm:text-[13px] font-semibold tracking-[0.2em] uppercase text-[#35C8F5]">
+                Intelligence for a world in crisis
+              </p>
 
-              <h1 className="text-[clamp(2.45rem,4.9vw,4.25rem)] font-bold leading-[1.06] tracking-[-0.03em] text-[var(--rf-text-primary)]">
-                When every second matters,{' '}
-                <span className="bg-gradient-to-r from-[#5869E8] via-[#089FCB] to-[#4758D6] dark:from-white dark:via-[#35C8F5] dark:to-[#8190FF] bg-clip-text text-transparent">
+              <h1 className="font-[var(--font-display)] text-[clamp(2.65rem,6vw,5.4rem)] font-bold leading-[1.03] tracking-[-0.035em] text-[#F7F9FF]">
+                When every second matters,
+                <br />
+                <span className="bg-gradient-to-r from-[#F7F9FF] via-[#35C8F5] to-[#7185FF] bg-clip-text text-transparent">
                   intelligence
                 </span>{' '}
                 changes everything.
               </h1>
 
-              <p className="text-[15.5px] sm:text-[17px] leading-[1.65] text-[var(--rf-text-secondary)] max-w-[54ch]">
-                RESQFLOW AI connects emergency intelligence, environmental risk, relief resources, and logistics
-                into one coordinated response network—helping decision-makers move from uncertainty to action.
+              <p className="text-[16px] sm:text-[18.5px] leading-[1.68] text-[#CBD5E1] max-w-[60ch]">
+                In moments of crisis, fragmented information costs time. RESQFLOW AI connects emergency
+                intelligence, environmental risks, relief resources, and logistics into one coordinated
+                response network.
               </p>
 
-              <div className="flex flex-wrap items-center gap-3.5 pt-1">
+              <div className="flex flex-wrap items-center gap-4 pt-2">
                 <button
                   type="button"
                   onClick={() => onEnterApp('overview')}
-                  className="rf-btn-primary h-[50px] px-6 text-[15px] group"
+                  className="inline-flex items-center gap-2.5 h-[52px] px-7 rounded-[12px] bg-[#7185FF] hover:bg-[#8294FF] text-white text-[15px] font-semibold transition-all duration-200 shadow-[0_8px_32px_rgba(113,133,255,0.36)] hover:shadow-[0_12px_38px_rgba(113,133,255,0.5)] group"
                 >
-                  <span>Explore Command Center</span>
+                  <span>Explore the Platform</span>
                   <ArrowRight className="w-4 h-4 transition-transform duration-200 group-hover:translate-x-0.5" />
                 </button>
                 <a
-                  href="#workflow"
-                  className="rf-btn-secondary h-[50px] px-6 text-[15px]"
+                  href="#mission"
+                  className="inline-flex items-center gap-2.5 h-[52px] px-6 rounded-[12px] border border-white/20 bg-[#0B1220]/55 hover:bg-[#111A2A]/85 hover:border-white/35 text-[#F7F9FF] text-[15px] font-medium backdrop-blur-md transition-all duration-200"
                 >
-                  <span>Discover How It Works</span>
+                  <span>Discover Our Mission</span>
+                  <ArrowDown className="w-4 h-4 text-[#35C8F5]" />
                 </a>
               </div>
-
-              {/* Honest Connected Workspace Context (No Fabricated Metrics) */}
-              <div className="pt-4 border-t border-[var(--rf-border-default)] flex flex-wrap items-center gap-x-6 gap-y-2 text-xs text-[var(--rf-text-muted)] tabular-nums">
-                <span>
-                  Realtime stream:{' '}
-                  <strong
-                    className={
-                      connectionState === 'LIVE'
-                        ? 'text-[#15966C] dark:text-[#35D6A0] font-semibold'
-                        : 'text-[#B97716] dark:text-[#FFB547] font-semibold'
-                    }
-                  >
-                    {connectionState}
-                  </strong>
-                </span>
-                <span aria-hidden="true">/</span>
-                <span>
-                  Active workspace:{' '}
-                  <strong className="text-[var(--rf-text-primary)] font-semibold">
-                    {mode === 'demo' ? 'Sandbox Demo' : 'Operational'}
-                  </strong>
-                </span>
-                <span aria-hidden="true">/</span>
-                <span>
-                  {liveCounts.incidents} incidents · {liveCounts.warehouses} warehouses · {liveCounts.dispatches}{' '}
-                  dispatches
-                </span>
-              </div>
             </div>
+          </div>
 
-            {/* Right Animated Command Network Visual */}
-            <div className="lg:col-span-6 relative">
-              <div className="rf-card p-5 sm:p-6 relative overflow-hidden">
-                <div className="flex items-center justify-between gap-3 pb-4 border-b border-[var(--rf-border-default)]">
-                  <div className="min-w-0">
-                    <div className="text-sm font-semibold text-[var(--rf-text-primary)]">
-                      Coordinated Relief Corridor Schematic
-                    </div>
-                    <div className="text-xs text-[var(--rf-text-muted)]">
-                      Illustrative network preview · Click any live module to open real workspace data
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => onEnterApp('map')}
-                    className="text-xs font-medium text-[#5869E8] dark:text-[#8190FF] hover:underline whitespace-nowrap shrink-0 inline-flex items-center gap-1"
-                  >
-                    <span>Live Map</span>
-                    <ArrowRight className="w-3.5 h-3.5" />
-                  </button>
-                </div>
+          {/* Bottom Hero Framing Bar: Scroll Indicator Left · Minimal Triad Right */}
+          <div className="relative z-10 max-w-[1360px] w-full mx-auto px-5 sm:px-8 flex items-end justify-between gap-6">
+            <a
+              href="#mission"
+              className="inline-flex items-center gap-3 text-xs tracking-[0.16em] uppercase text-[#A0AEC0] hover:text-white transition-colors"
+            >
+              <span className="relative w-[1.5px] h-10 bg-white/15 overflow-hidden rounded-full">
+                <span className="absolute inset-x-0 top-0 h-5 bg-gradient-to-b from-transparent via-[#35C8F5] to-[#7185FF] rf-scroll-beam" />
+              </span>
+              <span>Scroll to explore</span>
+            </a>
 
-                {/* High-Precision Animated SVG Tactical Network */}
-                <div className="relative mt-4 rounded-xl border border-[var(--rf-border-default)] bg-[#080D18] overflow-hidden aspect-[16/10]">
-                  <svg
-                    viewBox="0 0 640 400"
-                    className="w-full h-full"
-                    role="img"
-                    aria-label="Illustrative emergency intelligence corridor showing incident zones, regional warehouses, and safe relief routes"
-                  >
-                    <defs>
-                      <radialGradient id="heroMapGlow" cx="50%" cy="46%" r="58%">
-                        <stop offset="0%" stopColor="#6D7CFF" stopOpacity="0.24" />
-                        <stop offset="60%" stopColor="#35C8F5" stopOpacity="0.06" />
-                        <stop offset="100%" stopColor="#080D18" stopOpacity="0" />
-                      </radialGradient>
-                      <linearGradient id="routePrimary" x1="0%" y1="0%" x2="100%" y2="0%">
-                        <stop offset="0%" stopColor="#35C8F5" />
-                        <stop offset="100%" stopColor="#6D7CFF" />
-                      </linearGradient>
-                    </defs>
-
-                    <rect width="640" height="400" fill="#080D18" />
-                    <rect width="640" height="400" fill="url(#heroMapGlow)" />
-
-                    {/* Topographic Grid Lines */}
-                    <g stroke="rgba(148,163,184,0.10)" strokeWidth="1">
-                      {[64, 128, 192, 256, 320, 384, 448, 512, 576].map((x) => (
-                        <line key={x} x1={x} y1="0" x2={x} y2="400" />
-                      ))}
-                      {[80, 160, 240, 320].map((y) => (
-                        <line key={y} x1="0" y1={y} x2="640" y2={y} />
-                      ))}
-                    </g>
-
-                    {/* Topographic Contour Arcs */}
-                    <path
-                      d="M-20 310 Q 150 250, 300 280 T 660 210"
-                      fill="none"
-                      stroke="rgba(53,200,245,0.14)"
-                      strokeWidth="1.2"
-                    />
-                    <path
-                      d="M-20 355 Q 190 295, 340 320 T 660 265"
-                      fill="none"
-                      stroke="rgba(109,124,255,0.14)"
-                      strokeWidth="1.2"
-                    />
-                    <path
-                      d="M40 70 Q 220 120, 410 75 T 640 135"
-                      fill="none"
-                      stroke="rgba(148,163,184,0.11)"
-                      strokeWidth="1"
-                    />
-
-                    {/* Hazard Exclusion Zone */}
-                    <circle
-                      cx="336"
-                      cy="206"
-                      r="46"
-                      fill="rgba(255,92,112,0.09)"
-                      stroke="rgba(255,92,112,0.38)"
-                      strokeWidth="1.2"
-                      strokeDasharray="4 4"
-                    />
-                    <text
-                      x="336"
-                      y="266"
-                      textAnchor="middle"
-                      fill="#FF8A98"
-                      fontSize="9.5"
-                      fontFamily="JetBrains Mono, monospace"
-                    >
-                      FLOOD HAZARD AVOIDANCE
-                    </text>
-
-                    {/* Secondary Network Connections */}
-                    <path
-                      d="M120 278 Q 225 320, 368 310 T 520 156"
-                      fill="none"
-                      stroke="rgba(109,124,255,0.32)"
-                      strokeWidth="1.5"
-                    />
-                    <path
-                      d="M150 118 Q 255 102, 376 112 T 520 156"
-                      fill="none"
-                      stroke="rgba(53,200,245,0.3)"
-                      strokeWidth="1.5"
-                    />
-
-                    {/* Primary Animated Safe Relief Corridor (Warehouse -> Reroute -> Incident) */}
-                    <path
-                      d="M120 278 C 195 245, 225 142, 326 126 C 415 112, 465 138, 520 156"
-                      fill="none"
-                      stroke="url(#routePrimary)"
-                      strokeOpacity="0.28"
-                      strokeWidth="6"
-                      strokeLinecap="round"
-                    />
-                    <path
-                      d="M120 278 C 195 245, 225 142, 326 126 C 415 112, 465 138, 520 156"
-                      fill="none"
-                      stroke="#35C8F5"
-                      strokeWidth="2.2"
-                      strokeLinecap="round"
-                      className="rf-route-dash"
-                    />
-
-                    {/* Warehouse Hub Alpha */}
-                    <g transform="translate(120, 278)">
-                      <circle r="13" fill="rgba(53,214,160,0.16)" stroke="#35D6A0" strokeWidth="1.5" />
-                      <circle r="4.5" fill="#35D6A0" />
-                      <text
-                        y="26"
-                        textAnchor="middle"
-                        fill="#CBD5E1"
-                        fontSize="10"
-                        fontFamily="JetBrains Mono, monospace"
-                      >
-                        DEPOT ALPHA
-                      </text>
-                    </g>
-
-                    {/* Regional Depot North */}
-                    <g transform="translate(150, 118)">
-                      <circle r="10" fill="rgba(109,124,255,0.18)" stroke="#6D7CFF" strokeWidth="1.5" />
-                      <circle r="3.5" fill="#8190FF" />
-                      <text
-                        y="-16"
-                        textAnchor="middle"
-                        fill="#94A3B8"
-                        fontSize="9.5"
-                        fontFamily="JetBrains Mono, monospace"
-                      >
-                        NORTH HUB
-                      </text>
-                    </g>
-
-                    {/* Staging Relay Node */}
-                    <g transform="translate(326, 126)">
-                      <circle r="8" fill="#111A2A" stroke="#35C8F5" strokeWidth="1.6" />
-                      <circle r="2.8" fill="#FFFFFF" />
-                      <text
-                        y="-15"
-                        textAnchor="middle"
-                        fill="#35C8F5"
-                        fontSize="9.5"
-                        fontFamily="JetBrains Mono, monospace"
-                      >
-                        SAFE CORRIDOR
-                      </text>
-                    </g>
-
-                    {/* Incident Target Zone (Subtle expanding signal) */}
-                    <g transform="translate(520, 156)">
-                      <circle r="14" fill="none" stroke="#FF5C70" strokeWidth="1.4" className="rf-node-ring" />
-                      <circle r="14" fill="rgba(255,92,112,0.18)" stroke="#FF5C70" strokeWidth="1.6" />
-                      <circle r="5" fill="#FF5C70" />
-                      <text
-                        y="28"
-                        textAnchor="middle"
-                        fill="#FECDD3"
-                        fontSize="10"
-                        fontFamily="JetBrains Mono, monospace"
-                      >
-                        INCIDENT ZONE
-                      </text>
-                    </g>
-
-                    {/* Shelter Demand Node */}
-                    <g transform="translate(468, 304)">
-                      <circle r="9" fill="rgba(255,181,71,0.16)" stroke="#FFB547" strokeWidth="1.4" />
-                      <circle r="3.5" fill="#FFB547" />
-                      <text
-                        y="22"
-                        textAnchor="middle"
-                        fill="#CBD5E1"
-                        fontSize="9.5"
-                        fontFamily="JetBrains Mono, monospace"
-                      >
-                        SHELTER SITE
-                      </text>
-                    </g>
-                  </svg>
-                </div>
-
-                {/* 3 Structured Intelligence Readouts Below Map (Zero Cluttered Overlap on Small Screens, Gentle Float on Desktop) */}
-                <div className="mt-4 grid sm:grid-cols-3 gap-3">
-                  <div className="rf-card-surface p-3.5 space-y-1 rf-float-1">
-                    <div className="text-[11px] font-medium text-[var(--rf-text-muted)]">Risk Assessment</div>
-                    <div className="text-sm font-semibold text-[#B97716] dark:text-[#FFB547]">
-                      Deterministic v2.0
-                    </div>
-                    <div className="text-[11.5px] text-[var(--rf-text-muted)]">
-                      Weather + vulnerability factors
-                    </div>
-                  </div>
-                  <div className="rf-card-surface p-3.5 space-y-1 rf-float-2">
-                    <div className="text-[11px] font-medium text-[var(--rf-text-muted)]">Supply Ledger</div>
-                    <div className="text-sm font-semibold text-[#15966C] dark:text-[#35D6A0] tabular-nums">
-                      Atomic Stock Lock
-                    </div>
-                    <div className="text-[11.5px] text-[var(--rf-text-muted)]">
-                      Zero double-allocation
-                    </div>
-                  </div>
-                  <div className="rf-card-surface p-3.5 space-y-1 rf-float-3">
-                    <div className="text-[11px] font-medium text-[var(--rf-text-muted)]">AI Coordination</div>
-                    <div className="text-sm font-semibold text-[#5869E8] dark:text-[#8190FF]">
-                      8 Read-Only Agents
-                    </div>
-                    <div className="text-[11.5px] text-[var(--rf-text-muted)]">
-                      Human commander approval
-                    </div>
-                  </div>
-                </div>
-              </div>
+            <div className="hidden sm:flex flex-col items-end gap-1 text-right text-[11px] font-mono tracking-[0.16em] uppercase text-[#A0AEC0]">
+              <span>Emergency Intelligence</span>
+              <span>Resource Coordination</span>
+              <span className="text-[#35C8F5]">AI-Powered Response</span>
             </div>
           </div>
         </section>
 
         {/* ===================================================================
-            SECTION 2 — TRUST & CAPABILITY STRIP
+            SECTION 2 — THE PROBLEM / CINEMATIC STORYTELLING
            =================================================================== */}
         <section
-          id="capabilities"
-          className="py-12 sm:py-16 border-b border-[var(--rf-border-default)] bg-[var(--rf-bg-secondary)]"
+          id="mission"
+          className="relative py-24 sm:py-32 bg-gradient-to-b from-[#070B14] via-[#0B1220] to-[#070B14] border-t border-white/10"
         >
-          <div className="max-w-[1320px] mx-auto px-5 sm:px-8 space-y-8">
-            <div className="text-xs font-semibold tracking-[0.14em] uppercase text-[var(--rf-text-muted)]">
-              Built for coordinated emergency response
+          <div className="max-w-[1360px] mx-auto px-5 sm:px-8 grid lg:grid-cols-12 gap-12 lg:gap-16 items-start">
+            {/* Left Editorial Storytelling Column */}
+            <div className="lg:col-span-6 space-y-10">
+              <ScrollReveal className="space-y-5">
+                <p className="text-xs font-semibold tracking-[0.18em] uppercase text-[#FF5C70]">
+                  The Reality On The Ground
+                </p>
+                <h2 className="font-[var(--font-display)] text-3xl sm:text-[46px] font-bold leading-[1.09] tracking-[-0.025em] text-[#F7F9FF]">
+                  When disaster strikes, the challenge isn&apos;t just response.{' '}
+                  <span className="text-[#A0AEC0]">It&apos;s coordination.</span>
+                </h2>
+                <p className="text-base sm:text-[17px] leading-[1.7] text-[#A0AEC0] max-w-[54ch]">
+                  Emergency responders work relentlessly under extreme pressure. Yet critical hours are still
+                  lost stitching together disconnected alerts, shifting weather risks, warehouse counts, and
+                  road conditions.
+                </p>
+              </ScrollReveal>
+
+              <div className="divide-y divide-white/10 border-t border-b border-white/10">
+                {PROBLEM_POINTS.map((item, idx) => (
+                  <ScrollReveal key={item.index} delayMs={idx * 45} className="py-5 grid sm:grid-cols-12 gap-2 sm:gap-5">
+                    <div className="sm:col-span-2 font-mono text-xs font-semibold text-[#7185FF] pt-0.5 tabular-nums">
+                      {item.index}
+                    </div>
+                    <div className="sm:col-span-10 space-y-1">
+                      <h3 className="text-[16px] font-semibold text-[#F7F9FF]">{item.title}</h3>
+                      <p className="text-sm leading-relaxed text-[#A0AEC0]">{item.detail}</p>
+                    </div>
+                  </ScrollReveal>
+                ))}
+              </div>
             </div>
-            <div className="grid sm:grid-cols-2 lg:grid-cols-5 divide-y sm:divide-y-0 sm:divide-x divide-[var(--rf-border-default)]">
-              {CAPABILITIES.map((cap, idx) => {
-                const Icon = cap.icon;
-                return (
-                  <div
-                    key={cap.title}
-                    className={`py-4 sm:py-1 ${idx === 0 ? 'sm:pr-6' : idx === CAPABILITIES.length - 1 ? 'sm:pl-6' : 'sm:px-6'} space-y-2.5`}
-                  >
-                    <Icon className="w-4 h-4 text-[#5869E8] dark:text-[#35C8F5]" />
-                    <h2 className="text-[15px] font-semibold text-[var(--rf-text-primary)]">{cap.title}</h2>
-                    <p className="text-[13px] leading-relaxed text-[var(--rf-text-muted)]">
-                      {cap.description}
+
+            {/* Right Full-Height Documentary Photography Column */}
+            <div className="lg:col-span-6 lg:sticky lg:top-28">
+              <ScrollReveal direction="scale">
+                <figure className="group relative rounded-2xl overflow-hidden border border-white/10 bg-[#111A2A] shadow-[0_24px_64px_rgba(0,0,0,0.5)]">
+                  <CinematicImage
+                    theme="mission"
+                    hoverZoom
+                    scrim="editorial"
+                    className="aspect-[4/3] lg:aspect-[4/5] w-full"
+                  />
+                  <figcaption className="absolute inset-x-0 bottom-0 p-6 sm:p-8 flex flex-col gap-1.5">
+                    <span className="text-[11px] font-mono uppercase tracking-[0.16em] text-[#35C8F5]">
+                      Field Coordination Reality
+                    </span>
+                    <p className="text-base sm:text-lg font-medium text-[#F7F9FF] max-w-md leading-snug">
+                      Every responder needs the same live picture of hazards, inventory, and open corridors.
                     </p>
-                  </div>
-                );
-              })}
+                  </figcaption>
+                </figure>
+              </ScrollReveal>
             </div>
           </div>
         </section>
 
         {/* ===================================================================
-            SECTION 3 — PROBLEM STORYTELLING (ASYMMETRIC EDITORIAL LAYOUT)
+            SECTION 3 — VISUAL TRANSITION
            =================================================================== */}
-        <section className="py-20 sm:py-28 border-b border-[var(--rf-border-default)]">
-          <div className="max-w-[1320px] mx-auto px-5 sm:px-8 grid lg:grid-cols-12 gap-12 lg:gap-16 items-start">
-            <div className="lg:col-span-5 lg:sticky lg:top-28 space-y-5">
-              <div className="text-xs font-semibold tracking-[0.14em] uppercase text-[#E5465D] dark:text-[#FF5C70]">
-                The Coordination Gap
-              </div>
-              <h2 className="text-3xl sm:text-[40px] font-bold leading-[1.12] tracking-tight text-[var(--rf-text-primary)]">
-                Disasters don&apos;t wait for systems to catch up.
-              </h2>
-              <p className="text-[15.5px] leading-[1.7] text-[var(--rf-text-secondary)]">
-                Emergency teams rarely fail from lack of effort. They lose critical hours bridging disconnected
-                incident reports, stale warehouse spreadsheets, shifting weather hazards, and unverified logistics
-                handoffs.
+        <section className="py-24 sm:py-32 bg-[#070B14] border-t border-white/10">
+          <div className="max-w-[1360px] mx-auto px-5 sm:px-8 space-y-12">
+            <ScrollReveal className="max-w-3xl mx-auto text-center space-y-4">
+              <p className="text-xs font-semibold tracking-[0.18em] uppercase text-[#35C8F5]">
+                The Architectural Shift
               </p>
+              <h2 className="font-[var(--font-display)] text-3xl sm:text-[48px] font-bold leading-[1.08] tracking-[-0.03em] text-[#F7F9FF]">
+                From fragmented information to coordinated intelligence.
+              </h2>
+              <p className="text-base sm:text-[17px] text-[#A0AEC0] leading-relaxed">
+                Unifying live incident intake, environmental telemetry, stock ledgers, and corridor hazards into
+                a single operational network.
+              </p>
+            </ScrollReveal>
+
+            <ScrollReveal delayMs={120}>
+              <FragmentedToCoordinatedVisual />
+            </ScrollReveal>
+          </div>
+        </section>
+
+        {/* ===================================================================
+            SECTION 4 — WHAT RESQFLOW AI DOES (5 VARIED EDITORIAL COMPOSITIONS)
+           =================================================================== */}
+        <section
+          id="platform"
+          className="py-24 sm:py-32 bg-[#0B1220] border-t border-white/10"
+        >
+          <div className="max-w-[1360px] mx-auto px-5 sm:px-8 space-y-24 sm:space-y-28">
+            <ScrollReveal className="max-w-3xl space-y-4">
+              <p className="text-xs font-semibold tracking-[0.18em] uppercase text-[#7185FF]">
+                Platform Capabilities
+              </p>
+              <h2 className="font-[var(--font-display)] text-3xl sm:text-[50px] font-bold leading-[1.07] tracking-[-0.03em] text-[#F7F9FF]">
+                One network.
+                <br />
+                Every response connected.
+              </h2>
+            </ScrollReveal>
+
+            {/* 01 — Emergency Intelligence (Image Right) */}
+            <div className="grid lg:grid-cols-12 gap-10 lg:gap-14 items-center">
+              <ScrollReveal className="lg:col-span-5 space-y-5">
+                <div className="font-mono text-xs font-semibold tracking-[0.16em] text-[#35C8F5]">
+                  01 — EMERGENCY INTELLIGENCE
+                </div>
+                <h3 className="font-[var(--font-display)] text-2xl sm:text-[34px] font-bold leading-tight text-[#F7F9FF]">
+                  Transform incident reports and evolving conditions into a structured operational picture.
+                </h3>
+                <p className="text-[15.5px] leading-[1.7] text-[#A0AEC0]">
+                  Capture responder, agency, and public reports with coordinate validation, proximity duplicate
+                  detection, severity lifecycle tracking, and formal commander verification.
+                </p>
+                <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-[#CBD5E1] pt-1">
+                  <span>Spatial deduplication</span>
+                  <span aria-hidden="true" className="text-white/25">·</span>
+                  <span>Verification workflow</span>
+                  <span aria-hidden="true" className="text-white/25">·</span>
+                  <span>Live map tracking</span>
+                </div>
+                <div className="pt-2">
+                  <button
+                    type="button"
+                    onClick={() => onEnterApp('incidents')}
+                    className="inline-flex items-center gap-2 text-sm font-semibold text-[#7185FF] hover:text-[#98A8FF] transition-colors group"
+                  >
+                    <span>Explore Incident Command</span>
+                    <ArrowRight className="w-4 h-4 transition-transform group-hover:translate-x-0.5" />
+                  </button>
+                </div>
+              </ScrollReveal>
+              <ScrollReveal delayMs={100} className="lg:col-span-7">
+                <div className="group rounded-2xl overflow-hidden border border-white/10 bg-[#111A2A]">
+                  <CinematicImage
+                    theme="emergency_intelligence"
+                    hoverZoom
+                    scrim="subtle"
+                    className="aspect-[16/10] w-full"
+                  />
+                </div>
+              </ScrollReveal>
             </div>
 
-            <div className="lg:col-span-7 divide-y divide-[var(--rf-border-default)] border-t border-b border-[var(--rf-border-default)]">
-              {PROBLEMS.map((item) => (
-                <div key={item.num} className="py-6 grid sm:grid-cols-12 gap-3 sm:gap-6 items-baseline">
-                  <div className="sm:col-span-2 font-mono text-xs font-semibold text-[#5869E8] dark:text-[#8190FF] tabular-nums">
-                    {item.num}
+            {/* 02 — Risk Intelligence (Image Left) */}
+            <div className="grid lg:grid-cols-12 gap-10 lg:gap-14 items-center">
+              <ScrollReveal delayMs={80} className="lg:col-span-7 order-2 lg:order-1">
+                <div className="group rounded-2xl overflow-hidden border border-white/10 bg-[#111A2A]">
+                  <CinematicImage
+                    theme="risk_intelligence"
+                    hoverZoom
+                    scrim="subtle"
+                    className="aspect-[16/10] w-full"
+                  />
+                </div>
+              </ScrollReveal>
+              <ScrollReveal className="lg:col-span-5 order-1 lg:order-2 space-y-5">
+                <div className="font-mono text-xs font-semibold tracking-[0.16em] text-[#35C8F5]">
+                  02 — RISK INTELLIGENCE
+                </div>
+                <h3 className="font-[var(--font-display)] text-2xl sm:text-[34px] font-bold leading-tight text-[#F7F9FF]">
+                  Understand changing hazards, exposure, severity, and operational risk.
+                </h3>
+                <p className="text-[15.5px] leading-[1.7] text-[#A0AEC0]">
+                  Combine live Open-Meteo environmental telemetry with deterministic flood, wind, heat, and
+                  storm calculators—preserving immutable assessment history and transparent data completeness.
+                </p>
+                <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-[#CBD5E1] pt-1">
+                  <span>Deterministic scoring</span>
+                  <span aria-hidden="true" className="text-white/25">·</span>
+                  <span>Live weather feeds</span>
+                  <span aria-hidden="true" className="text-white/25">·</span>
+                  <span>Risk change deltas</span>
+                </div>
+                <div className="pt-2">
+                  <button
+                    type="button"
+                    onClick={() => onEnterApp('risk')}
+                    className="inline-flex items-center gap-2 text-sm font-semibold text-[#7185FF] hover:text-[#98A8FF] transition-colors group"
+                  >
+                    <span>Open Risk &amp; Weather Intel</span>
+                    <ArrowRight className="w-4 h-4 transition-transform group-hover:translate-x-0.5" />
+                  </button>
+                </div>
+              </ScrollReveal>
+            </div>
+
+            {/* 03 — Resource Intelligence (Full-Width Dramatic Panoramic Feature) */}
+            <ScrollReveal>
+              <div className="group relative rounded-3xl overflow-hidden border border-white/12 bg-[#111A2A] min-h-[420px] sm:min-h-[480px] flex items-end">
+                <div className="absolute inset-0">
+                  <CinematicImage
+                    theme="resource_intelligence"
+                    hoverZoom
+                    scrim="none"
+                    className="w-full h-full"
+                  />
+                  <div
+                    className="pointer-events-none absolute inset-0 bg-gradient-to-t from-[#070B14] via-[#070B14]/70 to-[#070B14]/25"
+                    aria-hidden="true"
+                  />
+                </div>
+                <div className="relative z-10 w-full p-7 sm:p-12 lg:p-14 grid lg:grid-cols-12 gap-8 items-end">
+                  <div className="lg:col-span-7 space-y-4">
+                    <div className="font-mono text-xs font-semibold tracking-[0.16em] text-[#35C8F5]">
+                      03 — RESOURCE INTELLIGENCE
+                    </div>
+                    <h3 className="font-[var(--font-display)] text-2xl sm:text-[38px] font-bold leading-[1.1] text-[#F7F9FF]">
+                      Know what resources are available, where they are located, and what communities need.
+                    </h3>
+                    <p className="text-[15.5px] leading-[1.7] text-[#CBD5E1] max-w-2xl">
+                      Manage operational warehouses, atomic stock ledgers, batch expiry monitoring, and
+                      concurrency-safe emergency reservations without negative stock or silent double allocation.
+                    </p>
                   </div>
-                  <div className="sm:col-span-10 space-y-1.5">
-                    <h3 className="text-[17px] font-semibold text-[var(--rf-text-primary)]">{item.title}</h3>
-                    <p className="text-sm leading-relaxed text-[var(--rf-text-muted)]">{item.body}</p>
+                  <div className="lg:col-span-5 flex flex-col lg:items-end gap-4">
+                    <div className="flex flex-wrap lg:justify-end gap-x-4 gap-y-1 text-xs text-[#CBD5E1]">
+                      <span>Atomic stock ledger</span>
+                      <span aria-hidden="true" className="text-white/25">·</span>
+                      <span>Expiry quarantine</span>
+                      <span aria-hidden="true" className="text-white/25">·</span>
+                      <span>Shortage alerts</span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => onEnterApp('warehouses')}
+                      className="inline-flex items-center gap-2 h-11 px-5 rounded-[10px] bg-white/10 hover:bg-white/16 border border-white/20 text-white text-sm font-semibold backdrop-blur-md transition-colors w-fit group/btn"
+                    >
+                      <span>Inspect Warehouses &amp; Inventory</span>
+                      <ArrowRight className="w-4 h-4 transition-transform group-hover/btn:translate-x-0.5" />
+                    </button>
                   </div>
                 </div>
+              </div>
+            </ScrollReveal>
+
+            {/* 04 — Smart Allocation (Image Right) */}
+            <div className="grid lg:grid-cols-12 gap-10 lg:gap-14 items-center">
+              <ScrollReveal className="lg:col-span-5 space-y-5">
+                <div className="font-mono text-xs font-semibold tracking-[0.16em] text-[#35C8F5]">
+                  04 — SMART ALLOCATION
+                </div>
+                <h3 className="font-[var(--font-display)] text-2xl sm:text-[34px] font-bold leading-tight text-[#F7F9FF]">
+                  Support smarter resource allocation using urgency, availability, and demand.
+                </h3>
+                <p className="text-[15.5px] leading-[1.7] text-[#A0AEC0]">
+                  Evaluate candidate warehouses across distance, stock freshness, operational readiness, and
+                  fairness aging. Automatically split large requests across depots while surfacing exact unmet
+                  shortages for human review.
+                </p>
+                <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-[#CBD5E1] pt-1">
+                  <span>Multi-warehouse split</span>
+                  <span aria-hidden="true" className="text-white/25">·</span>
+                  <span>Fairness aging</span>
+                  <span aria-hidden="true" className="text-white/25">·</span>
+                  <span>Commander override</span>
+                </div>
+                <div className="pt-2">
+                  <button
+                    type="button"
+                    onClick={() => onEnterApp('allocations')}
+                    className="inline-flex items-center gap-2 text-sm font-semibold text-[#7185FF] hover:text-[#98A8FF] transition-colors group"
+                  >
+                    <span>Open Allocation Engine</span>
+                    <ArrowRight className="w-4 h-4 transition-transform group-hover:translate-x-0.5" />
+                  </button>
+                </div>
+              </ScrollReveal>
+              <ScrollReveal delayMs={100} className="lg:col-span-7">
+                <div className="group rounded-2xl overflow-hidden border border-white/10 bg-[#111A2A]">
+                  <CinematicImage
+                    theme="smart_allocation"
+                    hoverZoom
+                    scrim="subtle"
+                    className="aspect-[16/10] w-full"
+                  />
+                </div>
+              </ScrollReveal>
+            </div>
+
+            {/* 05 — Logistics Coordination (Image Left) */}
+            <div className="grid lg:grid-cols-12 gap-10 lg:gap-14 items-center">
+              <ScrollReveal delayMs={80} className="lg:col-span-7 order-2 lg:order-1">
+                <div className="group rounded-2xl overflow-hidden border border-white/10 bg-[#111A2A]">
+                  <CinematicImage
+                    theme="logistics_coordination"
+                    hoverZoom
+                    scrim="subtle"
+                    className="aspect-[16/10] w-full"
+                  />
+                </div>
+              </ScrollReveal>
+              <ScrollReveal className="lg:col-span-5 order-1 lg:order-2 space-y-5">
+                <div className="font-mono text-xs font-semibold tracking-[0.16em] text-[#35C8F5]">
+                  05 — LOGISTICS COORDINATION
+                </div>
+                <h3 className="font-[var(--font-display)] text-2xl sm:text-[34px] font-bold leading-tight text-[#F7F9FF]">
+                  Connect resource planning to routing, dispatch, delivery, and response monitoring.
+                </h3>
+                <p className="text-[15.5px] leading-[1.7] text-[#A0AEC0]">
+                  Audit road closures and flood hazards before vehicles depart, validate fleet capacity and
+                  driver availability, enforce strict dispatch states, and reconcile delivered goods cleanly.
+                </p>
+                <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-[#CBD5E1] pt-1">
+                  <span>Hazard-aware routing</span>
+                  <span aria-hidden="true" className="text-white/25">·</span>
+                  <span>Fleet readiness</span>
+                  <span aria-hidden="true" className="text-white/25">·</span>
+                  <span>Delivery reconciliation</span>
+                </div>
+                <div className="pt-2">
+                  <button
+                    type="button"
+                    onClick={() => onEnterApp('dispatches')}
+                    className="inline-flex items-center gap-2 text-sm font-semibold text-[#7185FF] hover:text-[#98A8FF] transition-colors group"
+                  >
+                    <span>Open Logistics &amp; Dispatch</span>
+                    <ArrowRight className="w-4 h-4 transition-transform group-hover:translate-x-0.5" />
+                  </button>
+                </div>
+              </ScrollReveal>
+            </div>
+          </div>
+        </section>
+
+        {/* ===================================================================
+            SECTION 5 — MULTI-AGENT AI NETWORK
+           =================================================================== */}
+        <section
+          id="intelligence"
+          className="py-24 sm:py-32 bg-[#070B14] border-t border-white/10"
+        >
+          <div className="max-w-[1360px] mx-auto px-5 sm:px-8 space-y-12">
+            <ScrollReveal className="flex flex-col lg:flex-row lg:items-end justify-between gap-6">
+              <div className="max-w-2xl space-y-4">
+                <p className="text-xs font-semibold tracking-[0.18em] uppercase text-[#7185FF]">
+                  Multi-Agent AI Architecture
+                </p>
+                <h2 className="font-[var(--font-display)] text-3xl sm:text-[48px] font-bold leading-[1.08] tracking-[-0.03em] text-[#F7F9FF]">
+                  Intelligence that works together.
+                </h2>
+                <p className="text-base sm:text-[17px] leading-[1.7] text-[#A0AEC0]">
+                  RESQFLOW AI uses specialized intelligence workflows to analyze emergencies, environmental
+                  conditions, resources, logistics, and human impact—helping produce coordinated response
+                  recommendations that always remain under human review.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => onEnterApp('ai-command')}
+                className="inline-flex items-center gap-2 h-11 px-5 rounded-[10px] border border-[#7185FF]/45 bg-[#7185FF]/12 hover:bg-[#7185FF]/22 text-[#F7F9FF] text-sm font-semibold transition-colors whitespace-nowrap self-start lg:self-end group"
+              >
+                <span>Open AI Command Center</span>
+                <ArrowRight className="w-4 h-4 transition-transform group-hover:translate-x-0.5" />
+              </button>
+            </ScrollReveal>
+
+            <ScrollReveal delayMs={100}>
+              <MultiAgentNetworkVisual />
+            </ScrollReveal>
+          </div>
+        </section>
+
+        {/* ===================================================================
+            SECTION 6 — IMMERSIVE CURATED IMAGE GALLERY
+           =================================================================== */}
+        <section className="py-24 sm:py-32 bg-[#0B1220] border-t border-white/10">
+          <div className="max-w-[1360px] mx-auto px-5 sm:px-8 space-y-12">
+            <ScrollReveal className="max-w-2xl space-y-3">
+              <p className="text-xs font-semibold tracking-[0.18em] uppercase text-[#35C8F5]">
+                Across Every Phase Of Response
+              </p>
+              <h2 className="font-[var(--font-display)] text-3xl sm:text-[42px] font-bold leading-[1.1] tracking-[-0.025em] text-[#F7F9FF]">
+                Built for real environments, from orbital monitoring to last-mile delivery.
+              </h2>
+            </ScrollReveal>
+
+            <div className="grid grid-cols-1 md:grid-cols-12 gap-4 sm:gap-5">
+              {CURATED_GALLERY_ITEMS.map((item, idx) => (
+                <ScrollReveal
+                  key={item.id}
+                  delayMs={idx * 55}
+                  className={item.colSpan}
+                >
+                  <figure className={`group relative rounded-2xl overflow-hidden border border-white/10 bg-[#111A2A] ${item.aspect}`}>
+                    <CinematicImage
+                      theme={item.theme}
+                      objectPosition={item.objectPosition}
+                      hoverZoom
+                      scrim="editorial"
+                      className="w-full h-full"
+                    />
+                    <figcaption className="absolute inset-x-0 bottom-0 p-5 sm:p-6 flex flex-col gap-1">
+                      <span className="text-sm sm:text-base font-semibold text-[#F7F9FF]">
+                        {item.title}
+                      </span>
+                      <span className="text-xs sm:text-[13px] text-[#CBD5E1]/90">
+                        {item.subtitle}
+                      </span>
+                    </figcaption>
+                  </figure>
+                </ScrollReveal>
               ))}
             </div>
           </div>
         </section>
 
         {/* ===================================================================
-            SECTION 4 — CONNECTED RESPONSE NETWORK (8-STAGE WORKFLOW)
+            SECTION 7 — HUMAN-CENTERED IMPACT (FULL-WIDTH CINEMATIC)
            =================================================================== */}
         <section
-          id="workflow"
-          className="py-20 sm:py-28 border-b border-[var(--rf-border-default)] bg-[var(--rf-bg-secondary)]"
-          onMouseEnter={() => setStagePaused(true)}
-          onMouseLeave={() => setStagePaused(false)}
+          id="impact"
+          className="relative min-h-[72svh] flex items-center py-24 sm:py-32 overflow-hidden border-t border-white/10"
         >
-          <div className="max-w-[1320px] mx-auto px-5 sm:px-8 space-y-12">
-            <div className="max-w-2xl space-y-3">
-              <div className="text-xs font-semibold tracking-[0.14em] uppercase text-[#5869E8] dark:text-[#35C8F5]">
-                Connected Architecture
-              </div>
-              <h2 className="text-3xl sm:text-[40px] font-bold leading-[1.12] tracking-tight text-[var(--rf-text-primary)]">
-                One intelligence layer. Every response connected.
-              </h2>
-              <p className="text-[15.5px] leading-relaxed text-[var(--rf-text-secondary)]">
-                Select any stage in the emergency lifecycle to see how RESQFLOW turns raw field signals into
-                verified, human-approved relief delivery.
+          <div className="absolute inset-0 z-0">
+            <CinematicImage
+              theme="impact"
+              scrim="impact"
+              className="w-full h-full"
+            />
+            <div
+              className="pointer-events-none absolute inset-0 bg-gradient-to-t from-[#070B14] via-transparent to-[#070B14]/75"
+              aria-hidden="true"
+            />
+          </div>
+
+          <div className="relative z-10 max-w-[1360px] w-full mx-auto px-5 sm:px-8">
+            <ScrollReveal className="max-w-2xl space-y-6">
+              <p className="text-xs font-semibold tracking-[0.18em] uppercase text-[#35C8F5]">
+                Human-Centered Purpose
               </p>
-            </div>
-
-            {/* Interactive 8-Node Connected Pipeline */}
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
-              {WORKFLOW_STAGES.map((stage, idx) => {
-                const Icon = stage.icon;
-                const isActive = idx === activeStageIdx;
-                return (
-                  <button
-                    key={stage.id}
-                    type="button"
-                    onClick={() => {
-                      setActiveStageIdx(idx);
-                      setStagePaused(true);
-                    }}
-                    className={`text-left p-4 rounded-2xl border transition-all duration-200 ${
-                      isActive
-                        ? 'bg-[var(--rf-surface-elevated)] border-[var(--rf-border-active)] shadow-[var(--rf-shadow-elevated)]'
-                        : 'bg-[var(--rf-surface-card)]/70 border-[var(--rf-border-default)] hover:border-[var(--rf-border-strong)] hover:bg-[var(--rf-surface-hover)]'
-                    }`}
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="font-mono text-[11px] font-semibold text-[#5869E8] dark:text-[#8190FF] tabular-nums">
-                        {stage.step}
-                      </span>
-                      <Icon
-                        className={`w-4 h-4 ${
-                          isActive ? 'text-[#5869E8] dark:text-[#35C8F5]' : 'text-[var(--rf-text-muted)]'
-                        }`}
-                      />
-                    </div>
-                    <div className="mt-3 text-[15px] font-semibold text-[var(--rf-text-primary)]">
-                      {stage.title}
-                    </div>
-                    <div className="mt-1 text-xs text-[var(--rf-text-muted)] leading-relaxed">
-                      {stage.shortDesc}
-                    </div>
-                  </button>
-                );
-              })}
-            </div>
-
-            {/* Active Stage Inspector Panel */}
-            <div className="rf-card p-6 sm:p-8 flex flex-col md:flex-row md:items-center justify-between gap-6">
-              <div className="space-y-2 max-w-2xl">
-                <div className="text-xs font-mono text-[#5869E8] dark:text-[#35C8F5] tabular-nums">
-                  Stage {activeStage.step} of 08 · {activeStage.title}
-                </div>
-                <h3 className="text-xl font-bold text-[var(--rf-text-primary)]">{activeStage.shortDesc}</h3>
-                <p className="text-sm sm:text-[15px] text-[var(--rf-text-secondary)] leading-relaxed">
-                  {activeStage.detail}
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => onEnterApp(activeStage.targetView)}
-                className="rf-btn-primary shrink-0 self-start md:self-center group"
-              >
-                <span>{activeStage.targetLabel}</span>
-                <ArrowRight className="w-4 h-4 transition-transform group-hover:translate-x-0.5" />
-              </button>
-            </div>
+              <h2 className="font-[var(--font-display)] text-3xl sm:text-[54px] font-bold leading-[1.06] tracking-[-0.03em] text-[#F7F9FF]">
+                Behind every incident
+                <br />
+                is a human life.
+              </h2>
+              <p className="text-base sm:text-[18.5px] leading-[1.7] text-[#E2E8F0]">
+                Technology matters when it helps people make better decisions, coordinate resources faster,
+                and reach communities when they need support most.
+              </p>
+              <p className="text-sm text-[#CBD5E1] leading-relaxed">
+                RESQFLOW AI is engineered to clarify facts, respect responder judgment, and keep accountability
+                with the human teams serving communities on the ground.
+              </p>
+            </ScrollReveal>
           </div>
         </section>
 
         {/* ===================================================================
-            SECTION 5 — PREMIUM EDITORIAL FEATURE SHOWCASES (ALTERNATING)
+            SECTION 8 — FINAL CINEMATIC CTA
            =================================================================== */}
-        <section id="platform" className="py-20 sm:py-28 border-b border-[var(--rf-border-default)]">
-          <div className="max-w-[1320px] mx-auto px-5 sm:px-8 space-y-24">
-            {/* Feature 1: Emergency & Environmental Intelligence */}
-            <div className="grid lg:grid-cols-12 gap-10 lg:gap-14 items-center">
-              <div className="lg:col-span-5 space-y-5">
-                <div className="text-xs font-semibold tracking-[0.14em] uppercase text-[#5869E8] dark:text-[#8190FF]">
-                  01. Emergency &amp; Environmental Intelligence
-                </div>
-                <h2 className="text-2xl sm:text-[32px] font-bold leading-tight text-[var(--rf-text-primary)]">
-                  Verified incident intake grounded in live weather telemetry.
-                </h2>
-                <p className="text-[15px] leading-[1.7] text-[var(--rf-text-secondary)]">
-                  Validate coordinates, detect duplicate proximity reports, and evaluate real Open-Meteo rainfall,
-                  wind, heat, and storm forecasts alongside population vulnerability—always flagging incomplete data
-                  honestly instead of zero-filling.
-                </p>
-                <div className="pt-2 flex flex-wrap gap-3">
-                  <button
-                    type="button"
-                    onClick={() => onEnterApp('incidents')}
-                    className="rf-btn-secondary text-xs"
-                  >
-                    <span>Inspect Incidents</span>
-                    <ArrowRight className="w-3.5 h-3.5" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => onEnterApp('risk')}
-                    className="rf-btn-secondary text-xs"
-                  >
-                    <span>Open Risk &amp; Weather</span>
-                  </button>
-                </div>
+        <section className="relative py-28 sm:py-36 bg-[#070B14] border-t border-white/10 overflow-hidden">
+          <ClosingNetworkBackdrop />
+          <div className="relative z-10 max-w-3xl mx-auto px-5 sm:px-8 text-center space-y-7">
+            <ScrollReveal className="space-y-6">
+              <div className="inline-flex items-center justify-center">
+                <BrandMark size={46} />
               </div>
-
-              <div className="lg:col-span-7 rf-card p-6 space-y-5">
-                <div className="flex items-center justify-between border-b border-[var(--rf-border-default)] pb-4">
-                  <div>
-                    <div className="text-sm font-semibold text-[var(--rf-text-primary)]">
-                      Deterministic Risk &amp; Telemetry Breakdown
-                    </div>
-                    <div className="text-xs text-[var(--rf-text-muted)]">
-                      Schematic preview · Real assessments stored with immutable audit versions
-                    </div>
-                  </div>
-                  <span className="text-xs font-mono text-[#B97716] dark:text-[#FFB547] font-semibold">
-                    PREVIEW
-                  </span>
-                </div>
-                <div className="grid sm:grid-cols-3 gap-4">
-                  <div className="rf-card-surface p-4 space-y-1.5">
-                    <div className="text-xs text-[var(--rf-text-muted)]">Hazard Exposure</div>
-                    <div className="text-2xl font-bold tabular-nums text-[var(--rf-text-primary)]">4 Factors</div>
-                    <div className="text-xs text-[var(--rf-text-muted)]">Flood · Wind · Heat · Storm</div>
-                  </div>
-                  <div className="rf-card-surface p-4 space-y-1.5">
-                    <div className="text-xs text-[var(--rf-text-muted)]">Weather Source</div>
-                    <div className="text-2xl font-bold text-[#089FCB] dark:text-[#35C8F5]">Open-Meteo</div>
-                    <div className="text-xs text-[var(--rf-text-muted)]">Live + outage-safe fallback</div>
-                  </div>
-                  <div className="rf-card-surface p-4 space-y-1.5">
-                    <div className="text-xs text-[var(--rf-text-muted)]">Duplicate Guard</div>
-                    <div className="text-2xl font-bold text-[#15966C] dark:text-[#35D6A0]">Spatial</div>
-                    <div className="text-xs text-[var(--rf-text-muted)]">Distance + time + hazard type</div>
-                  </div>
-                </div>
-                <div className="space-y-2.5 pt-1">
-                  {[
-                    { label: 'Severity & Vulnerability Weight', pct: 84, color: 'bg-[#FF5C70]' },
-                    { label: 'Live Environmental Hazard Index', pct: 68, color: 'bg-[#FFB547]' },
-                    { label: 'Verification & Evidence Completeness', pct: 92, color: 'bg-[#35C8F5]' },
-                  ].map((bar) => (
-                    <div key={bar.label} className="space-y-1">
-                      <div className="flex justify-between text-xs">
-                        <span className="text-[var(--rf-text-secondary)]">{bar.label}</span>
-                        <span className="font-mono text-[var(--rf-text-muted)] tabular-nums">Weighted factor</span>
-                      </div>
-                      <div className="h-1.5 rounded-full bg-[var(--rf-surface-raised)] overflow-hidden">
-                        <div className={`h-full rounded-full ${bar.color}`} style={{ width: `${bar.pct}%` }} />
-                      </div>
-                    </div>
-                  ))}
-                </div>
+              <h2 className="font-[var(--font-display)] text-3xl sm:text-[52px] font-bold leading-[1.07] tracking-[-0.03em] text-[#F7F9FF]">
+                Every minute matters.
+                <br />
+                Every decision should count.
+              </h2>
+              <p className="text-base sm:text-lg text-[#A0AEC0] max-w-xl mx-auto leading-relaxed">
+                Connect intelligence. Coordinate resources. Strengthen emergency response.
+              </p>
+              <div className="flex flex-wrap items-center justify-center gap-4 pt-2">
+                <button
+                  type="button"
+                  onClick={() => onEnterApp('overview')}
+                  className="inline-flex items-center gap-2.5 h-[52px] px-7 rounded-[12px] bg-[#7185FF] hover:bg-[#8294FF] text-white text-[15px] font-semibold transition-all duration-200 shadow-[0_8px_32px_rgba(113,133,255,0.36)] group"
+                >
+                  <span>Enter RESQFLOW AI</span>
+                  <ArrowRight className="w-4 h-4 transition-transform group-hover:translate-x-0.5" />
+                </button>
+                <a
+                  href="#mission"
+                  className="inline-flex items-center gap-2 h-[52px] px-6 rounded-[12px] border border-white/15 bg-[#111A2A]/80 hover:bg-[#19263A] text-[#F7F9FF] text-[15px] font-medium transition-colors"
+                >
+                  <span>Explore Our Mission</span>
+                </a>
               </div>
-            </div>
-
-            {/* Feature 2: Resource Intelligence & Smart Allocation (Reversed) */}
-            <div className="grid lg:grid-cols-12 gap-10 lg:gap-14 items-center">
-              <div className="lg:col-span-7 order-2 lg:order-1 rf-card p-6 space-y-5">
-                <div className="flex items-center justify-between border-b border-[var(--rf-border-default)] pb-4">
-                  <div>
-                    <div className="text-sm font-semibold text-[var(--rf-text-primary)]">
-                      Atomic Ledger &amp; Multi-Warehouse Allocation
-                    </div>
-                    <div className="text-xs text-[var(--rf-text-muted)]">
-                      Available = On-Hand − Reserved · Concurrency-safe stock protection
-                    </div>
-                  </div>
-                  <span className="text-xs font-mono text-[#15966C] dark:text-[#35D6A0] font-semibold">
-                    TRANSACTIONAL
-                  </span>
-                </div>
-                <div className="grid sm:grid-cols-2 gap-4">
-                  <div className="rf-card-surface p-4 space-y-2">
-                    <div className="flex items-center justify-between text-xs font-medium text-[var(--rf-text-primary)]">
-                      <span>Warehouse Stock Integrity</span>
-                      <Box className="w-4 h-4 text-[#5869E8] dark:text-[#8190FF]" />
-                    </div>
-                    <p className="text-xs text-[var(--rf-text-muted)] leading-relaxed">
-                      Every receive, reserve, release, transfer, damage, and dispatch writes an immutable stock
-                      ledger movement—preventing double allocation across parallel emergency requests.
-                    </p>
-                  </div>
-                  <div className="rf-card-surface p-4 space-y-2">
-                    <div className="flex items-center justify-between text-xs font-medium text-[var(--rf-text-primary)]">
-                      <span>13-Factor Split Matching</span>
-                      <Sparkles className="w-4 h-4 text-[#089FCB] dark:text-[#35C8F5]" />
-                    </div>
-                    <p className="text-xs text-[var(--rf-text-muted)] leading-relaxed">
-                      Scores distance, freshness, depot accessibility, urgency, and fairness aging. Splits large
-                      requests across multiple depots and surfaces exact unmet shortages.
-                    </p>
-                  </div>
-                </div>
-              </div>
-
-              <div className="lg:col-span-5 order-1 lg:order-2 space-y-5">
-                <div className="text-xs font-semibold tracking-[0.14em] uppercase text-[#15966C] dark:text-[#35D6A0]">
-                  02. Resource &amp; Allocation Intelligence
-                </div>
-                <h2 className="text-2xl sm:text-[32px] font-bold leading-tight text-[var(--rf-text-primary)]">
-                  Every relief kit accounted for from warehouse shelf to shelter handoff.
-                </h2>
-                <p className="text-[15px] leading-[1.7] text-[var(--rf-text-secondary)]">
-                  Eliminate hidden stockouts, expired medical batches, and competing claims. Commanders review
-                  transparent allocation candidates, adjust quantities inline, and reserve inventory atomically.
-                </p>
-                <div className="pt-2 flex flex-wrap gap-3">
-                  <button
-                    type="button"
-                    onClick={() => onEnterApp('warehouses')}
-                    className="rf-btn-secondary text-xs"
-                  >
-                    <span>Warehouses &amp; Ledger</span>
-                    <ArrowRight className="w-3.5 h-3.5" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => onEnterApp('allocations')}
-                    className="rf-btn-secondary text-xs"
-                  >
-                    <span>Smart Allocation</span>
-                  </button>
-                </div>
-              </div>
-            </div>
-
-            {/* Feature 3: Logistics & Route Intelligence */}
-            <div className="grid lg:grid-cols-12 gap-10 lg:gap-14 items-center">
-              <div className="lg:col-span-5 space-y-5">
-                <div className="text-xs font-semibold tracking-[0.14em] uppercase text-[#089FCB] dark:text-[#35C8F5]">
-                  03. Logistics &amp; Dispatch Execution
-                </div>
-                <h2 className="text-2xl sm:text-[32px] font-bold leading-tight text-[var(--rf-text-primary)]">
-                  Route around active hazards with strict fleet and delivery verification.
-                </h2>
-                <p className="text-[15px] leading-[1.7] text-[var(--rf-text-secondary)]">
-                  Evaluate corridor safety against verified closures, floods, and bridge damage. Match cargo weight
-                  and unit volume to operational vehicles, enforce driver readiness, and reconcile delivered vs.
-                  damaged quantities cleanly.
-                </p>
-                <div className="pt-2 flex flex-wrap gap-3">
-                  <button
-                    type="button"
-                    onClick={() => onEnterApp('routes')}
-                    className="rf-btn-secondary text-xs"
-                  >
-                    <span>Route Optimization</span>
-                    <ArrowRight className="w-3.5 h-3.5" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => onEnterApp('dispatches')}
-                    className="rf-btn-secondary text-xs"
-                  >
-                    <span>Active Dispatches</span>
-                  </button>
-                </div>
-              </div>
-
-              <div className="lg:col-span-7 rf-card p-6 space-y-4">
-                <div className="flex items-center justify-between border-b border-[var(--rf-border-default)] pb-4">
-                  <div className="text-sm font-semibold text-[var(--rf-text-primary)]">
-                    Controlled Dispatch State Machine
-                  </div>
-                  <span className="text-xs font-mono text-[var(--rf-text-muted)]">STRICT TRANSITIONS</span>
-                </div>
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-                  {[
-                    { step: 'Pending Approval', note: 'Commander gate', tone: 'text-[#B97716] dark:text-[#FFB547]' },
-                    { step: 'Approved', note: 'Stock reserved', tone: 'text-[#5869E8] dark:text-[#8190FF]' },
-                    { step: 'In Transit', note: 'GPS & hazard watch', tone: 'text-[#089FCB] dark:text-[#35C8F5]' },
-                    { step: 'Delivered', note: 'Ledger reconciled', tone: 'text-[#15966C] dark:text-[#35D6A0]' },
-                  ].map((s, idx) => (
-                    <div key={s.step} className="rf-card-surface p-3.5 space-y-1">
-                      <div className="text-[11px] font-mono text-[var(--rf-text-muted)]">0{idx + 1}</div>
-                      <div className={`text-xs font-semibold ${s.tone}`}>{s.step}</div>
-                      <div className="text-[11.5px] text-[var(--rf-text-muted)]">{s.note}</div>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            </div>
-
-            {/* Feature 4: Multi-Agent AI Coordination */}
-            <div id="multi-agent" className="grid lg:grid-cols-12 gap-10 lg:gap-14 items-center">
-              <div className="lg:col-span-7 order-2 lg:order-1 rf-card p-6 space-y-5">
-                <div className="flex items-center justify-between border-b border-[var(--rf-border-default)] pb-4">
-                  <div>
-                    <div className="text-sm font-semibold text-[var(--rf-text-primary)]">
-                      8-Agent Read-Only Coordination Network
-                    </div>
-                    <div className="text-xs text-[var(--rf-text-muted)]">
-                      Central orchestrator · Evidence separation · Mandatory commander sign-off
-                    </div>
-                  </div>
-                  <span className="text-xs font-mono text-[#5869E8] dark:text-[#8190FF] font-semibold">
-                    HUMAN-IN-THE-LOOP
-                  </span>
-                </div>
-
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
-                  {[
-                    'Emergency Intel',
-                    'Environmental Intel',
-                    'Resource Intel',
-                    'Human Impact',
-                    'Logistics Intel',
-                    'Response Planner',
-                    'Response Monitor',
-                    'Safety Verifier',
-                  ].map((agentName) => (
-                    <div
-                      key={agentName}
-                      className="rf-card-surface p-3 space-y-1 text-left"
-                    >
-                      <div className="text-xs font-semibold text-[var(--rf-text-primary)] truncate">
-                        {agentName}
-                      </div>
-                      <div className="text-[11px] font-mono text-[var(--rf-text-muted)]">Read-only</div>
-                    </div>
-                  ))}
-                </div>
-
-                <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-[var(--rf-border-default)] text-xs text-[var(--rf-text-muted)]">
-                  <span>Evidence tagged: Verified Fact · Calculated · AI Interpretation · Unknown</span>
-                  <span className="text-[#15966C] dark:text-[#35D6A0] font-medium inline-flex items-center gap-1">
-                    <CheckCircle2 className="w-3.5 h-3.5" /> Live revalidation before execution
-                  </span>
-                </div>
-              </div>
-
-              <div className="lg:col-span-5 order-1 lg:order-2 space-y-5">
-                <div className="text-xs font-semibold tracking-[0.14em] uppercase text-[#5869E8] dark:text-[#8190FF]">
-                  04. Multi-Agent AI Command Center
-                </div>
-                <h2 className="text-2xl sm:text-[32px] font-bold leading-tight text-[var(--rf-text-primary)]">
-                  Specialized agents analyze every angle. Humans authorize every action.
-                </h2>
-                <p className="text-[15px] leading-[1.7] text-[var(--rf-text-secondary)]">
-                  Eight domain-scoped agents detect cross-agent conflicts, stress-test 11 isolated what-if
-                  simulations without touching live data, and propose evidence-backed response plans that only
-                  execute after commander approval and live state revalidation.
-                </p>
-                <div className="pt-2 flex flex-wrap gap-3">
-                  <button
-                    type="button"
-                    onClick={() => onEnterApp('ai-command')}
-                    className="rf-btn-primary text-xs"
-                  >
-                    <Bot className="w-3.5 h-3.5" />
-                    <span>Open AI Command Center</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => onEnterApp('tactical-3d')}
-                    className="rf-btn-secondary text-xs"
-                  >
-                    <Compass className="w-3.5 h-3.5" />
-                    <span>3D Tactical Twin</span>
-                  </button>
-                </div>
-              </div>
-            </div>
-          </div>
-        </section>
-
-        {/* ===================================================================
-            SECTION 6 — FINAL CINEMATIC CTA
-           =================================================================== */}
-        <section className="py-20 sm:py-28 relative overflow-hidden">
-          <div
-            className="pointer-events-none absolute inset-0 opacity-60"
-            style={{
-              background:
-                theme === 'dark'
-                  ? 'radial-gradient(ellipse at center, rgba(109,124,255,0.14) 0%, rgba(8,13,24,0) 68%)'
-                  : 'radial-gradient(ellipse at center, rgba(88,105,232,0.09) 0%, rgba(244,247,251,0) 68%)',
-            }}
-            aria-hidden="true"
-          />
-          <div className="relative z-10 max-w-3xl mx-auto px-5 sm:px-8 text-center space-y-6">
-            <div className="inline-flex items-center justify-center">
-              <BrandMark size={44} />
-            </div>
-            <h2 className="text-3xl sm:text-[44px] font-bold leading-[1.1] tracking-tight text-[var(--rf-text-primary)]">
-              Every minute matters.
-              <br />
-              Every decision should count.
-            </h2>
-            <p className="text-base sm:text-lg text-[var(--rf-text-secondary)]">
-              Predict risks. Coordinate resources. Deliver relief. Save lives.
-            </p>
-            <div className="pt-2 flex flex-wrap items-center justify-center gap-3.5">
-              <button
-                type="button"
-                onClick={() => onEnterApp('overview')}
-                className="rf-btn-primary h-[50px] px-7 text-[15px] group"
-              >
-                <span>Enter Command Center</span>
-                <ArrowRight className="w-4 h-4 transition-transform group-hover:translate-x-0.5" />
-              </button>
-              <button
-                type="button"
-                onClick={() => onEnterApp('map')}
-                className="rf-btn-secondary h-[50px] px-6 text-[15px]"
-              >
-                <MapPin className="w-4 h-4" />
-                <span>View Live Emergency Map</span>
-              </button>
-            </div>
+            </ScrollReveal>
           </div>
         </section>
       </main>
 
       {/* =====================================================================
-          SOPHISTICATED FOOTER
+          SECTION 9 — PREMIUM FOOTER
          ===================================================================== */}
-      <footer className="border-t border-[var(--rf-border-default)] bg-[var(--rf-bg-secondary)] py-12">
-        <div className="max-w-[1320px] mx-auto px-5 sm:px-8 grid sm:grid-cols-2 lg:grid-cols-4 gap-8">
-          <div className="space-y-3 sm:col-span-2 lg:col-span-1">
+      <footer className="relative bg-[#070B14] pt-16 pb-12">
+        {/* Subtle luminous indigo-to-cyan top hairline */}
+        <div
+          className="absolute top-0 inset-x-0 h-[1px] bg-gradient-to-r from-transparent via-[#7185FF]/60 to-transparent"
+          aria-hidden="true"
+        />
+
+        <div className="max-w-[1360px] mx-auto px-5 sm:px-8 grid sm:grid-cols-2 lg:grid-cols-6 gap-10">
+          <div className="sm:col-span-2 space-y-4">
             <div className="flex items-center gap-2.5">
-              <BrandMark size={26} />
-              <span className="font-[var(--font-display)] text-base font-bold text-[var(--rf-text-primary)]">
+              <BrandMark size={28} />
+              <span className="font-[var(--font-display)] text-base font-bold text-[#F7F9FF]">
                 RESQFLOW AI
               </span>
             </div>
-            <p className="text-xs leading-relaxed text-[var(--rf-text-muted)]">
-              Autonomous Emergency Response &amp; Supply Chain Intelligence Network. Built for human-controlled
-              disaster coordination.
+            <p className="text-xs font-medium text-[#CBD5E1]">
+              Autonomous Emergency Response &amp; Supply Chain Intelligence Network
+            </p>
+            <p className="text-xs leading-relaxed text-[#A0AEC0] max-w-xs">
+              Predict risks. Coordinate resources. Deliver relief. Save lives.
             </p>
           </div>
 
-          <div className="space-y-2.5">
-            <div className="text-xs font-semibold text-[var(--rf-text-primary)]">Command</div>
-            <div className="flex flex-col items-start gap-2 text-xs text-[var(--rf-text-muted)]">
-              <button type="button" onClick={() => onEnterApp('overview')} className="hover:text-[var(--rf-text-primary)]">
+          <div className="space-y-3">
+            <div className="text-xs font-semibold uppercase tracking-[0.14em] text-[#F7F9FF]">Platform</div>
+            <div className="flex flex-col items-start gap-2.5 text-xs text-[#A0AEC0]">
+              <button type="button" onClick={() => onEnterApp('overview')} className="hover:text-white transition-colors">
                 Command Overview
               </button>
-              <button type="button" onClick={() => onEnterApp('map')} className="hover:text-[var(--rf-text-primary)]">
+              <button type="button" onClick={() => onEnterApp('map')} className="hover:text-white transition-colors">
                 Live Emergency Map
               </button>
-              <button type="button" onClick={() => onEnterApp('incidents')} className="hover:text-[var(--rf-text-primary)]">
-                Incidents
+              <button type="button" onClick={() => onEnterApp('incidents')} className="hover:text-white transition-colors">
+                Incident Management
               </button>
-              <button type="button" onClick={() => onEnterApp('risk')} className="hover:text-[var(--rf-text-primary)]">
-                Risk &amp; Weather Intel
-              </button>
-            </div>
-          </div>
-
-          <div className="space-y-2.5">
-            <div className="text-xs font-semibold text-[var(--rf-text-primary)]">Operations</div>
-            <div className="flex flex-col items-start gap-2 text-xs text-[var(--rf-text-muted)]">
-              <button type="button" onClick={() => onEnterApp('relief')} className="hover:text-[var(--rf-text-primary)]">
-                Relief Requests
-              </button>
-              <button type="button" onClick={() => onEnterApp('warehouses')} className="hover:text-[var(--rf-text-primary)]">
+              <button type="button" onClick={() => onEnterApp('warehouses')} className="hover:text-white transition-colors">
                 Warehouses &amp; Inventory
               </button>
-              <button type="button" onClick={() => onEnterApp('allocations')} className="hover:text-[var(--rf-text-primary)]">
-                Resource Allocation
+            </div>
+          </div>
+
+          <div className="space-y-3">
+            <div className="text-xs font-semibold uppercase tracking-[0.14em] text-[#F7F9FF]">Intelligence</div>
+            <div className="flex flex-col items-start gap-2.5 text-xs text-[#A0AEC0]">
+              <button type="button" onClick={() => onEnterApp('ai-command')} className="hover:text-white transition-colors">
+                AI Command Center
               </button>
-              <button type="button" onClick={() => onEnterApp('dispatches')} className="hover:text-[var(--rf-text-primary)]">
-                Logistics &amp; Dispatch
+              <button type="button" onClick={() => onEnterApp('risk')} className="hover:text-white transition-colors">
+                Risk &amp; Weather Intel
+              </button>
+              <button type="button" onClick={() => onEnterApp('allocations')} className="hover:text-white transition-colors">
+                Smart Allocation
+              </button>
+              <button type="button" onClick={() => onEnterApp('analytics')} className="hover:text-white transition-colors">
+                Operational Analytics
               </button>
             </div>
           </div>
 
-          <div className="space-y-2.5">
-            <div className="text-xs font-semibold text-[var(--rf-text-primary)]">Intelligence &amp; Governance</div>
-            <div className="flex flex-col items-start gap-2 text-xs text-[var(--rf-text-muted)]">
-              <button type="button" onClick={() => onEnterApp('ai-command')} className="hover:text-[var(--rf-text-primary)]">
-                AI Command Center
+          <div className="space-y-3">
+            <div className="text-xs font-semibold uppercase tracking-[0.14em] text-[#F7F9FF]">Mission</div>
+            <div className="flex flex-col items-start gap-2.5 text-xs text-[#A0AEC0]">
+              <a href="#mission" className="hover:text-white transition-colors">
+                The Coordination Gap
+              </a>
+              <a href="#platform" className="hover:text-white transition-colors">
+                Connected Response
+              </a>
+              <a href="#impact" className="hover:text-white transition-colors">
+                Human-Centered Aid
+              </a>
+              <button type="button" onClick={() => onEnterApp('relief')} className="hover:text-white transition-colors">
+                Relief Requests
               </button>
-              <button type="button" onClick={() => onEnterApp('analytics')} className="hover:text-[var(--rf-text-primary)]">
-                Analytics &amp; CSV
+            </div>
+          </div>
+
+          <div className="space-y-3">
+            <div className="text-xs font-semibold uppercase tracking-[0.14em] text-[#F7F9FF]">Technology</div>
+            <div className="flex flex-col items-start gap-2.5 text-xs text-[#A0AEC0]">
+              <button type="button" onClick={() => onEnterApp('dispatches')} className="hover:text-white transition-colors">
+                Logistics &amp; Dispatch
               </button>
-              <button type="button" onClick={() => onEnterApp('notifications')} className="hover:text-[var(--rf-text-primary)]">
-                Alerts &amp; Notifications
+              <button type="button" onClick={() => onEnterApp('tactical-3d')} className="hover:text-white transition-colors">
+                3D Tactical Twin
               </button>
-              <button type="button" onClick={() => onEnterApp('admin')} className="hover:text-[var(--rf-text-primary)]">
-                Admin &amp; Health
+              <button type="button" onClick={() => onEnterApp('workspace')} className="hover:text-white transition-colors">
+                Workspace Integration
+              </button>
+              <button type="button" onClick={() => onEnterApp('admin')} className="hover:text-white transition-colors">
+                System Health
               </button>
             </div>
           </div>
         </div>
 
-        <div className="max-w-[1320px] mx-auto px-5 sm:px-8 mt-10 pt-6 border-t border-[var(--rf-border-default)] flex flex-col sm:flex-row items-center justify-between gap-3 text-xs text-[var(--rf-text-muted)]">
-          <span>RESQFLOW AI · Predict risks. Coordinate resources. Deliver relief. Save lives.</span>
+        <div className="max-w-[1360px] mx-auto px-5 sm:px-8 mt-14 pt-6 border-t border-white/10 flex flex-col sm:flex-row items-center justify-between gap-3 text-xs text-[#A0AEC0]">
+          <span>RESQFLOW AI · Emergency Response &amp; Supply Chain Intelligence</span>
           <span className="inline-flex items-center gap-1.5">
-            <Shield className="w-3.5 h-3.5 text-[#5869E8] dark:text-[#8190FF]" />
-            <span>Human-controlled emergency operations architecture</span>
+            <Shield className="w-3.5 h-3.5 text-[#7185FF]" />
+            <span>Human-approved emergency coordination</span>
           </span>
         </div>
       </footer>
