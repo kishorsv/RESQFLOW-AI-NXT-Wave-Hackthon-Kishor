@@ -3,25 +3,67 @@ import type {
   Allocation,
   AllocationLineItem,
   DataMode,
+  DuplicateMatch,
   FreshnessStatus,
   Incident,
+  IncidentStatus,
+  IncidentType,
   InventoryStock,
   PredictionRecord,
   PriorityBreakdown,
   ReliefRequest,
   RiskAssessment,
+  RiskAssessmentStatus,
   RiskBand,
+  RiskChangeComparison,
   RiskFactorValue,
   RouteResult,
   Severity,
+  SeverityLevelNumber,
   Warehouse,
+  WeatherFreshnessCode,
   WeatherObservation,
+  WeatherRiskResult,
 } from '../src/shared/types.ts';
-import { store } from './store.ts';
+import { DEFAULT_RISK_WEIGHTS, store } from './store.ts';
 
 // ============================================================================
-// 1. GEOSPATIAL ENGINE (Haversine, Bounding Box, Radius, Duplicate Proximity)
+// 1. GEOSPATIAL, VALIDATION, STATUS TRANSITIONS & DUPLICATE DETECTION ENGINE
 // ============================================================================
+
+export const SEVERITY_TO_LEVEL: Record<Severity, SeverityLevelNumber> = {
+  low: 1,
+  medium: 2,
+  high: 4,
+  critical: 5,
+};
+
+export function severityToLevel(sev: Severity): SeverityLevelNumber {
+  return SEVERITY_TO_LEVEL[sev];
+}
+
+export function levelToSeverity(level: number): Severity {
+  if (level >= 5) return 'critical';
+  if (level === 4) return 'high';
+  if (level >= 2) return 'medium';
+  return 'low';
+}
+
+export const INCIDENT_STATUS_TRANSITIONS: Record<IncidentStatus, IncidentStatus[]> = {
+  reported: ['under_review', 'verified', 'active', 'escalated', 'resolved', 'archived'],
+  under_review: ['verified', 'active', 'escalated', 'resolved', 'archived'],
+  verified: ['active', 'escalated', 'contained', 'resolved', 'archived'],
+  active: ['escalated', 'contained', 'resolved', 'archived'],
+  escalated: ['active', 'contained', 'resolved', 'archived'],
+  contained: ['active', 'escalated', 'resolved', 'archived'],
+  resolved: ['active', 'under_review', 'archived'],
+  archived: ['under_review', 'active'],
+};
+
+export function isValidIncidentTransition(from: IncidentStatus, to: IncidentStatus): boolean {
+  if (from === to) return true;
+  return (INCIDENT_STATUS_TRANSITIONS[from] || []).includes(to);
+}
 
 export function haversineKm(lat1: number, lng1: number, lat2: number, lng2: number): number {
   const R = 6371;
@@ -46,12 +88,39 @@ export function validateCoordinates(lat: number, lng: number): boolean {
   );
 }
 
-export function detectPossibleDuplicates(
-  candidate: { type: string; lat: number; lng: number; title: string; mode: DataMode },
+export function analyzeCoordinates(lat: number, lng: number, region?: string): { valid: boolean; warnings: string[] } {
+  const warnings: string[] = [];
+  if (!validateCoordinates(lat, lng)) {
+    return { valid: false, warnings: ['Coordinates fall outside valid WGS-84 bounds (lat -90..90, lng -180..180).'] };
+  }
+  if (lat === 0 && lng === 0) {
+    warnings.push('Coordinates are (0, 0) Null Island — verify GPS fix before relying on spatial intelligence.');
+  }
+  // Heuristic check for commonly swapped lat/lng in South/East Asia or high-longitude regions
+  const reg = (region || '').toLowerCase();
+  if (
+    (reg.includes('india') || reg.includes('tamil') || reg.includes('chennai') || reg.includes('chengalpattu') || reg.includes('kancheepuram')) &&
+    (lat > 40 || lng < 60)
+  ) {
+    warnings.push('Coordinates may have latitude/longitude swapped or fall outside the stated region — verify location pin.');
+  }
+  return { valid: true, warnings };
+}
+
+export function detectDetailedDuplicates(
+  candidate: {
+    id?: string;
+    type: IncidentType | string;
+    lat: number;
+    lng: number;
+    title: string;
+    reportedAt?: string;
+    mode: DataMode;
+  },
   existingIncidents: Incident[]
-): string[] {
-  const windowMs = 24 * 60 * 60 * 1000; // 24 hours
-  const now = Date.now();
+): DuplicateMatch[] {
+  const windowMinutes = 24 * 60; // 24 hours
+  const candidateTime = candidate.reportedAt ? new Date(candidate.reportedAt).getTime() : Date.now();
   const titleWords = new Set(
     candidate.title
       .toLowerCase()
@@ -59,17 +128,64 @@ export function detectPossibleDuplicates(
       .filter((w) => w.length > 3)
   );
 
-  return existingIncidents
-    .filter((inc) => {
-      if (inc.mode !== candidate.mode) return false;
-      if (inc.status === 'resolved' || inc.status === 'archived') return false;
-      const distKm = haversineKm(candidate.lat, candidate.lng, inc.lat, inc.lng);
-      const timeDiff = Math.abs(now - new Date(inc.reportedAt).getTime());
-      const incWords = inc.title.toLowerCase().split(/\W+/).filter((w) => w.length > 3);
-      const overlap = incWords.filter((w) => titleWords.has(w)).length;
-      return (inc.type === candidate.type && distKm <= 12 && timeDiff <= windowMs) || (distKm <= 4 && overlap >= 2);
-    })
-    .map((i) => i.id);
+  const matches: DuplicateMatch[] = [];
+
+  for (const inc of existingIncidents) {
+    if (candidate.id && inc.id === candidate.id) continue;
+    if (inc.mode !== candidate.mode) continue;
+    if (inc.status === 'resolved' || inc.status === 'archived') continue;
+
+    const distanceKm = haversineKm(candidate.lat, candidate.lng, inc.lat, inc.lng);
+    const timeDiffMinutes = Math.round(Math.abs(candidateTime - new Date(inc.reportedAt).getTime()) / 60_000);
+    const incWords = inc.title.toLowerCase().split(/\W+/).filter((w) => w.length > 3);
+    const overlapWords = incWords.filter((w) => titleWords.has(w));
+    const sameType = inc.type === candidate.type;
+
+    const similarityFactors: string[] = [];
+    if (sameType) similarityFactors.push(`Matching incident type (${inc.type})`);
+    if (distanceKm <= 5) similarityFactors.push(`Very close geographic proximity (${distanceKm} km)`);
+    else if (distanceKm <= 15) similarityFactors.push(`Same operational vicinity (${distanceKm} km)`);
+    if (timeDiffMinutes <= 180) similarityFactors.push(`Reported within ${timeDiffMinutes} minutes`);
+    else if (timeDiffMinutes <= windowMinutes) similarityFactors.push(`Reported within 24h window (${Math.round(timeDiffMinutes / 60)}h apart)`);
+    if (overlapWords.length >= 2) similarityFactors.push(`Shared title keywords: ${overlapWords.slice(0, 4).join(', ')}`);
+
+    const isMatch =
+      (sameType && distanceKm <= 12 && timeDiffMinutes <= windowMinutes) ||
+      (distanceKm <= 4 && overlapWords.length >= 2);
+
+    if (isMatch) {
+      const likelihood: DuplicateMatch['likelihood'] =
+        sameType && distanceKm <= 3 && timeDiffMinutes <= 180
+          ? 'high'
+          : (sameType && distanceKm <= 8) || overlapWords.length >= 3
+          ? 'medium'
+          : 'low';
+
+      matches.push({
+        duplicateIncidentId: inc.id,
+        title: inc.title,
+        type: inc.type,
+        status: inc.status,
+        distanceKm,
+        timeDiffMinutes,
+        similarityFactors,
+        likelihood,
+        recommendation:
+          likelihood === 'high'
+            ? 'Commander review recommended: consider linking as a field report under the existing incident rather than tracking separately.'
+            : 'Review geographic overlap and timeline; confirm whether this represents a distinct impact zone.',
+      });
+    }
+  }
+
+  return matches.sort((a, b) => a.distanceKm - b.distanceKm);
+}
+
+export function detectPossibleDuplicates(
+  candidate: { type: string; lat: number; lng: number; title: string; mode: DataMode },
+  existingIncidents: Incident[]
+): string[] {
+  return detectDetailedDuplicates(candidate, existingIncidents).map((m) => m.duplicateIncidentId);
 }
 
 export function findNearestWarehouses(lat: number, lng: number, mode: DataMode, limit = 5) {
@@ -99,9 +215,19 @@ export function computeFreshness(timestampIso: string | null, limitSeconds: numb
   return 'stale';
 }
 
+export function toWeatherFreshnessCode(status: FreshnessStatus, dataQuality?: string): WeatherFreshnessCode {
+  if (dataQuality === 'invalid') return 'INVALID';
+  if (status === 'outage' || status === 'missing') return 'UNAVAILABLE';
+  if (status === 'stale' || status === 'delayed') return 'STALE';
+  return 'FRESH';
+}
+
 // ============================================================================
-// 3. WEATHER & ENVIRONMENTAL INTELLIGENCE (Real Open-Meteo API + Resilience)
+// 3. WEATHER & ENVIRONMENTAL INTELLIGENCE (Open-Meteo + Dedup + Modular Risk)
 // ============================================================================
+
+export const WEATHER_UNAVAILABLE_NOTICE =
+  'Weather data unavailable — displaying last available observation, if any.';
 
 const WMO_CODES: Record<number, string> = {
   0: 'Clear sky',
@@ -125,43 +251,446 @@ const WMO_CODES: Record<number, string> = {
   99: 'Thunderstorm with heavy hail',
 };
 
+const WEATHER_RULE_VERSION = 'weather-risk-v2.0';
+
+// Provider telemetry & in-flight deduplication map
+const weatherInFlight = new Map<string, Promise<WeatherObservation>>();
+const weatherProviderStats = {
+  provider: 'Open-Meteo REST API',
+  endpoint: 'https://api.open-meteo.com/v1/forecast',
+  totalRequests: 0,
+  cacheHits: 0,
+  dedupedHits: 0,
+  failedRequests: 0,
+  lastSuccessAt: null as string | null,
+  lastFailureAt: null as string | null,
+  lastError: null as string | null,
+  lastLatencyMs: null as number | null,
+};
+
+export function getWeatherProviderStatus() {
+  const freshnessLimit = store.state.settings.weatherFreshnessSeconds;
+  const freshCached = store.state.weatherObservations.filter(
+    (w) => computeFreshness(w.fetchTimestamp, freshnessLimit) === 'fresh'
+  ).length;
+  const health = store.state.integrations.find((i) => i.id === 'int-weather');
+  return {
+    provider: weatherProviderStats.provider,
+    status: health?.status || 'healthy',
+    totalRequests: weatherProviderStats.totalRequests,
+    cacheHits: weatherProviderStats.cacheHits,
+    dedupedHits: weatherProviderStats.dedupedHits,
+    failedRequests: weatherProviderStats.failedRequests,
+    cachedObservations: store.state.weatherObservations.length,
+    freshCachedObservations: freshCached,
+    inFlightRequests: weatherInFlight.size,
+    freshnessLimitSeconds: freshnessLimit,
+    lastSuccessAt: weatherProviderStats.lastSuccessAt || health?.lastSuccessAt || null,
+    lastFailureAt: weatherProviderStats.lastFailureAt,
+    lastError: weatherProviderStats.lastError || health?.lastError || null,
+    lastLatencyMs: weatherProviderStats.lastLatencyMs ?? health?.latencyMs ?? null,
+    ruleVersion: WEATHER_RULE_VERSION,
+  };
+}
+
+// ============================================================================
+// 3A. MODULAR PROVIDER-INDEPENDENT WEATHER RISK CALCULATORS
+// ============================================================================
+
+export function calculateFloodWeatherRisk(weather: WeatherObservation | null): WeatherRiskResult {
+  const unavailableFactors: string[] = [];
+  const triggeredRules: string[] = [];
+  const evidence: string[] = [];
+
+  if (!weather || weather.freshnessStatus === 'outage' || weather.freshnessStatus === 'missing') {
+    return {
+      hazardType: 'flood',
+      score: null,
+      level: 'INSUFFICIENT_DATA',
+      ruleVersion: WEATHER_RULE_VERSION,
+      triggeredRules: [],
+      unavailableFactors: ['Current rainfall (mm/hr)', 'Forecast precipitation accumulation (24h)'],
+      evidence: [],
+      explanation: 'Cannot evaluate flood weather risk — live meteorological telemetry unavailable.',
+    };
+  }
+
+  const rainNow = weather.rainfallMm ?? weather.precipitationMm;
+  const forecastPrecipValues = (weather.forecastSummary || [])
+    .map((f) => f.precipMm)
+    .filter((v): v is number => typeof v === 'number' && Number.isFinite(v));
+  const dailyPrecipValues = (weather.dailyForecast || [])
+    .map((d) => d.precipSumMm)
+    .filter((v): v is number => typeof v === 'number' && Number.isFinite(v));
+
+  if (rainNow === null) unavailableFactors.push('Current rainfall intensity (mm/hr)');
+  if (forecastPrecipValues.length === 0 && dailyPrecipValues.length === 0) {
+    unavailableFactors.push('Forecast precipitation accumulation');
+  }
+
+  if (rainNow === null && forecastPrecipValues.length === 0 && dailyPrecipValues.length === 0) {
+    return {
+      hazardType: 'flood',
+      score: null,
+      level: 'INSUFFICIENT_DATA',
+      ruleVersion: WEATHER_RULE_VERSION,
+      triggeredRules,
+      unavailableFactors,
+      evidence,
+      explanation: 'Insufficient rainfall and forecast data to score flood weather risk.',
+    };
+  }
+
+  let score = 8;
+  if (rainNow !== null) {
+    evidence.push(`Current rainfall/precipitation: ${rainNow.toFixed(1)} mm/hr`);
+    if (rainNow >= 30) {
+      score += 62;
+      triggeredRules.push(`Extreme rainfall intensity >= 30 mm/hr (${rainNow.toFixed(1)} mm/hr)`);
+    } else if (rainNow >= 10) {
+      score += 42;
+      triggeredRules.push(`Heavy rainfall intensity >= 10 mm/hr (${rainNow.toFixed(1)} mm/hr)`);
+    } else if (rainNow >= 2.5) {
+      score += 20;
+      triggeredRules.push(`Moderate rainfall intensity >= 2.5 mm/hr (${rainNow.toFixed(1)} mm/hr)`);
+    }
+  }
+
+  const forecastSum =
+    dailyPrecipValues.length > 0
+      ? dailyPrecipValues[0]
+      : forecastPrecipValues.reduce((acc, v) => acc + v, 0);
+  if (forecastPrecipValues.length > 0 || dailyPrecipValues.length > 0) {
+    evidence.push(`Projected 24h precipitation accumulation: ${forecastSum.toFixed(1)} mm`);
+    if (forecastSum >= 100) {
+      score += 32;
+      triggeredRules.push(`24h rainfall accumulation >= 100 mm (${forecastSum.toFixed(1)} mm)`);
+    } else if (forecastSum >= 50) {
+      score += 22;
+      triggeredRules.push(`24h rainfall accumulation >= 50 mm (${forecastSum.toFixed(1)} mm)`);
+    } else if (forecastSum >= 20) {
+      score += 10;
+      triggeredRules.push(`24h rainfall accumulation >= 20 mm (${forecastSum.toFixed(1)} mm)`);
+    }
+  }
+
+  const finalScore = Math.min(100, Math.round(score));
+  return {
+    hazardType: 'flood',
+    score: finalScore,
+    level: scoreToRiskBand(finalScore),
+    ruleVersion: WEATHER_RULE_VERSION,
+    triggeredRules,
+    unavailableFactors,
+    evidence,
+    explanation:
+      triggeredRules.length > 0
+        ? `Flood weather risk ${finalScore}/100 (${scoreToRiskBand(finalScore)}): ${triggeredRules.join('; ')}.`
+        : `Flood weather risk ${finalScore}/100 (${scoreToRiskBand(finalScore)}): precipitation within nominal range.`,
+  };
+}
+
+export function calculateHeatWeatherRisk(weather: WeatherObservation | null): WeatherRiskResult {
+  const unavailableFactors: string[] = [];
+  const triggeredRules: string[] = [];
+  const evidence: string[] = [];
+
+  if (!weather || weather.freshnessStatus === 'outage' || weather.freshnessStatus === 'missing') {
+    return {
+      hazardType: 'heat',
+      score: null,
+      level: 'INSUFFICIENT_DATA',
+      ruleVersion: WEATHER_RULE_VERSION,
+      triggeredRules: [],
+      unavailableFactors: ['Air temperature (°C)', 'Apparent temperature (°C)', 'Relative humidity (%)'],
+      evidence: [],
+      explanation: 'Cannot evaluate heat weather risk — meteorological data unavailable.',
+    };
+  }
+
+  if (weather.temperatureC === null && weather.feelsLikeC === null) {
+    return {
+      hazardType: 'heat',
+      score: null,
+      level: 'INSUFFICIENT_DATA',
+      ruleVersion: WEATHER_RULE_VERSION,
+      triggeredRules: [],
+      unavailableFactors: ['Air temperature (°C)', 'Apparent temperature (°C)'],
+      evidence: [],
+      explanation: 'Missing temperature readings; heat risk cannot be computed.',
+    };
+  }
+
+  const effectiveTemp = weather.feelsLikeC ?? weather.temperatureC!;
+  if (weather.temperatureC !== null) evidence.push(`Air temperature: ${weather.temperatureC.toFixed(1)}°C`);
+  if (weather.feelsLikeC !== null) evidence.push(`Apparent temperature: ${weather.feelsLikeC.toFixed(1)}°C`);
+  else unavailableFactors.push('Apparent temperature (°C)');
+  if (weather.humidityPct !== null) evidence.push(`Relative humidity: ${weather.humidityPct.toFixed(0)}%`);
+  else unavailableFactors.push('Relative humidity (%)');
+
+  let score = 10;
+  if (effectiveTemp >= 45) {
+    score = 92;
+    triggeredRules.push(`Extreme heat hazard >= 45°C apparent (${effectiveTemp.toFixed(1)}°C)`);
+  } else if (effectiveTemp >= 41) {
+    score = 74;
+    triggeredRules.push(`Severe heat stress >= 41°C apparent (${effectiveTemp.toFixed(1)}°C)`);
+  } else if (effectiveTemp >= 37) {
+    score = 52;
+    triggeredRules.push(`Elevated heat advisory >= 37°C apparent (${effectiveTemp.toFixed(1)}°C)`);
+  } else if (effectiveTemp >= 33) {
+    score = 30;
+  }
+
+  if (weather.humidityPct !== null && weather.humidityPct >= 75 && effectiveTemp >= 35) {
+    score = Math.min(100, score + 10);
+    triggeredRules.push(`Compounding high humidity (${weather.humidityPct.toFixed(0)}%) with elevated heat`);
+  }
+
+  return {
+    hazardType: 'heat',
+    score,
+    level: scoreToRiskBand(score),
+    ruleVersion: WEATHER_RULE_VERSION,
+    triggeredRules,
+    unavailableFactors,
+    evidence,
+    explanation:
+      triggeredRules.length > 0
+        ? `Heat weather risk ${score}/100 (${scoreToRiskBand(score)}): ${triggeredRules.join('; ')}.`
+        : `Heat weather risk ${score}/100 (${scoreToRiskBand(score)}): thermal conditions within nominal range.`,
+  };
+}
+
+export function calculateWindWeatherRisk(weather: WeatherObservation | null): WeatherRiskResult {
+  const unavailableFactors: string[] = [];
+  const triggeredRules: string[] = [];
+  const evidence: string[] = [];
+
+  if (!weather || weather.freshnessStatus === 'outage' || weather.freshnessStatus === 'missing') {
+    return {
+      hazardType: 'wind',
+      score: null,
+      level: 'INSUFFICIENT_DATA',
+      ruleVersion: WEATHER_RULE_VERSION,
+      triggeredRules: [],
+      unavailableFactors: ['Sustained wind speed (km/h)', 'Wind gusts (km/h)'],
+      evidence: [],
+      explanation: 'Cannot evaluate wind weather risk — meteorological data unavailable.',
+    };
+  }
+
+  if (weather.windSpeedKmh === null && (weather.windGustKmh === null || weather.windGustKmh === undefined)) {
+    return {
+      hazardType: 'wind',
+      score: null,
+      level: 'INSUFFICIENT_DATA',
+      ruleVersion: WEATHER_RULE_VERSION,
+      triggeredRules: [],
+      unavailableFactors: ['Sustained wind speed (km/h)', 'Wind gusts (km/h)'],
+      evidence: [],
+      explanation: 'Missing wind speed and gust readings.',
+    };
+  }
+
+  const wind = weather.windSpeedKmh ?? 0;
+  const gust = weather.windGustKmh ?? null;
+  if (weather.windSpeedKmh !== null) evidence.push(`Sustained wind: ${weather.windSpeedKmh.toFixed(1)} km/h`);
+  else unavailableFactors.push('Sustained wind speed (km/h)');
+  if (gust !== null) evidence.push(`Wind gusts: ${gust.toFixed(1)} km/h`);
+  else unavailableFactors.push('Wind gusts (km/h)');
+
+  const peakWind = Math.max(wind, gust ?? 0);
+  let score = 10;
+  if (peakWind >= 90) {
+    score = 92;
+    triggeredRules.push(`Destructive storm-force winds >= 90 km/h (${peakWind.toFixed(1)} km/h)`);
+  } else if (peakWind >= 65) {
+    score = 72;
+    triggeredRules.push(`Severe wind hazard >= 65 km/h (${peakWind.toFixed(1)} km/h)`);
+  } else if (peakWind >= 45) {
+    score = 48;
+    triggeredRules.push(`High wind advisory >= 45 km/h (${peakWind.toFixed(1)} km/h)`);
+  } else if (peakWind >= 28) {
+    score = 26;
+  }
+
+  return {
+    hazardType: 'wind',
+    score,
+    level: scoreToRiskBand(score),
+    ruleVersion: WEATHER_RULE_VERSION,
+    triggeredRules,
+    unavailableFactors,
+    evidence,
+    explanation:
+      triggeredRules.length > 0
+        ? `Wind weather risk ${score}/100 (${scoreToRiskBand(score)}): ${triggeredRules.join('; ')}.`
+        : `Wind weather risk ${score}/100 (${scoreToRiskBand(score)}): winds within nominal range.`,
+  };
+}
+
+export function calculateStormWeatherRisk(weather: WeatherObservation | null): WeatherRiskResult {
+  const flood = calculateFloodWeatherRisk(weather);
+  const wind = calculateWindWeatherRisk(weather);
+  const unavailableFactors = Array.from(new Set([...flood.unavailableFactors, ...wind.unavailableFactors]));
+  const triggeredRules = [...flood.triggeredRules, ...wind.triggeredRules];
+  const evidence = [...flood.evidence, ...wind.evidence];
+
+  if (flood.score === null && wind.score === null) {
+    return {
+      hazardType: 'storm',
+      score: null,
+      level: 'INSUFFICIENT_DATA',
+      ruleVersion: WEATHER_RULE_VERSION,
+      triggeredRules: [],
+      unavailableFactors,
+      evidence: [],
+      explanation: 'Insufficient meteorological inputs to score storm risk.',
+    };
+  }
+
+  const code = weather?.weatherCode ?? null;
+  let stormBonus = 0;
+  if (code !== null && code >= 95) {
+    stormBonus = 22;
+    triggeredRules.push(`Active convective thunderstorm WMO code ${code} (${weather?.condition})`);
+    evidence.push(`Weather condition code: ${code} (${weather?.condition})`);
+  }
+
+  const base =
+    flood.score !== null && wind.score !== null
+      ? Math.round(Math.max(flood.score, wind.score) * 0.65 + ((flood.score + wind.score) / 2) * 0.35)
+      : flood.score ?? wind.score ?? 0;
+
+  const finalScore = Math.min(100, base + stormBonus);
+  return {
+    hazardType: 'storm',
+    score: finalScore,
+    level: scoreToRiskBand(finalScore),
+    ruleVersion: WEATHER_RULE_VERSION,
+    triggeredRules,
+    unavailableFactors,
+    evidence,
+    explanation:
+      triggeredRules.length > 0
+        ? `Storm weather risk ${finalScore}/100 (${scoreToRiskBand(finalScore)}): ${triggeredRules.join('; ')}.`
+        : `Storm weather risk ${finalScore}/100 (${scoreToRiskBand(finalScore)}): no severe storm triggers active.`,
+  };
+}
+
+export function calculateGeneralEnvironmentalRisk(weather: WeatherObservation | null): WeatherRiskResult {
+  const flood = calculateFloodWeatherRisk(weather);
+  const heat = calculateHeatWeatherRisk(weather);
+  const wind = calculateWindWeatherRisk(weather);
+  const storm = calculateStormWeatherRisk(weather);
+
+  const validScores = [flood.score, heat.score, wind.score, storm.score].filter(
+    (s): s is number => s !== null
+  );
+  const unavailableFactors = Array.from(
+    new Set([...flood.unavailableFactors, ...heat.unavailableFactors, ...wind.unavailableFactors])
+  );
+  const triggeredRules = Array.from(
+    new Set([...flood.triggeredRules, ...heat.triggeredRules, ...wind.triggeredRules, ...storm.triggeredRules])
+  );
+  const evidence = Array.from(new Set([...flood.evidence, ...heat.evidence, ...wind.evidence]));
+
+  if (validScores.length === 0) {
+    return {
+      hazardType: 'general',
+      score: null,
+      level: 'INSUFFICIENT_DATA',
+      ruleVersion: WEATHER_RULE_VERSION,
+      triggeredRules: [],
+      unavailableFactors,
+      evidence: [],
+      explanation: 'Insufficient meteorological inputs to evaluate environmental exposure.',
+    };
+  }
+
+  const maxScore = Math.max(...validScores);
+  const avgScore = validScores.reduce((a, b) => a + b, 0) / validScores.length;
+  const finalScore = Math.min(100, Math.round(maxScore * 0.72 + avgScore * 0.28));
+
+  return {
+    hazardType: 'general',
+    score: finalScore,
+    level: scoreToRiskBand(finalScore),
+    ruleVersion: WEATHER_RULE_VERSION,
+    triggeredRules,
+    unavailableFactors,
+    evidence,
+    explanation:
+      triggeredRules.length > 0
+        ? `General environmental exposure ${finalScore}/100 (${scoreToRiskBand(finalScore)}): ${triggeredRules.join('; ')}.`
+        : `General environmental exposure ${finalScore}/100 (${scoreToRiskBand(finalScore)}): nominal meteorological conditions.`,
+  };
+}
+
+export function calculateIncidentWeatherRisk(incidentType: IncidentType, weather: WeatherObservation | null): WeatherRiskResult {
+  if (incidentType === 'flood' || incidentType === 'flash_flood' || incidentType === 'landslide') {
+    return calculateFloodWeatherRisk(weather);
+  }
+  if (incidentType === 'heatwave' || incidentType === 'wildfire') {
+    return calculateHeatWeatherRisk(weather);
+  }
+  if (incidentType === 'cyclone' || incidentType === 'severe_storm') {
+    return calculateStormWeatherRisk(weather);
+  }
+  if (incidentType === 'power_failure') {
+    return calculateWindWeatherRisk(weather);
+  }
+  return calculateGeneralEnvironmentalRisk(weather);
+}
+
 function evaluateWeatherTriggers(obs: {
   rainfallMm: number | null;
   precipitationMm: number | null;
   windSpeedKmh: number | null;
+  windGustKmh?: number | null;
   temperatureC: number | null;
 }): { triggers: string[]; classification: RiskBand; explanation: string } {
   const triggers: string[] = [];
   let score = 10;
 
-  const rain = Math.max(obs.rainfallMm ?? 0, obs.precipitationMm ?? 0);
-  if (rain >= 30) {
-    triggers.push(`Extreme rainfall rule crossed (${rain.toFixed(1)} mm/hr >= 30 mm/hr system threshold)`);
-    score += 55;
-  } else if (rain >= 10) {
-    triggers.push(`Heavy rainfall rule crossed (${rain.toFixed(1)} mm/hr >= 10 mm/hr system threshold)`);
-    score += 32;
-  } else if (rain >= 2.5) {
-    triggers.push(`Moderate precipitation detected (${rain.toFixed(1)} mm/hr)`);
-    score += 15;
+  const rain =
+    obs.rainfallMm !== null || obs.precipitationMm !== null
+      ? Math.max(obs.rainfallMm ?? 0, obs.precipitationMm ?? 0)
+      : null;
+  if (rain !== null) {
+    if (rain >= 30) {
+      triggers.push(`Extreme rainfall rule crossed (${rain.toFixed(1)} mm/hr >= 30 mm/hr system threshold)`);
+      score += 55;
+    } else if (rain >= 10) {
+      triggers.push(`Heavy rainfall rule crossed (${rain.toFixed(1)} mm/hr >= 10 mm/hr system threshold)`);
+      score += 32;
+    } else if (rain >= 2.5) {
+      triggers.push(`Moderate precipitation detected (${rain.toFixed(1)} mm/hr)`);
+      score += 15;
+    }
   }
 
-  const wind = obs.windSpeedKmh ?? 0;
-  if (wind >= 75) {
-    triggers.push(`Severe storm wind rule crossed (${wind.toFixed(1)} km/h >= 75 km/h system threshold)`);
-    score += 40;
-  } else if (wind >= 45) {
-    triggers.push(`High wind advisory threshold (${wind.toFixed(1)} km/h >= 45 km/h)`);
-    score += 22;
+  const wind = obs.windSpeedKmh !== null ? Math.max(obs.windSpeedKmh, obs.windGustKmh ?? 0) : null;
+  if (wind !== null) {
+    if (wind >= 75) {
+      triggers.push(`Severe storm wind rule crossed (${wind.toFixed(1)} km/h >= 75 km/h system threshold)`);
+      score += 40;
+    } else if (wind >= 45) {
+      triggers.push(`High wind advisory threshold (${wind.toFixed(1)} km/h >= 45 km/h)`);
+      score += 22;
+    }
   }
 
-  const temp = obs.temperatureC ?? 25;
-  if (temp >= 42) {
-    triggers.push(`Extreme heat rule crossed (${temp.toFixed(1)}°C >= 42°C system threshold)`);
-    score += 35;
-  } else if (temp >= 38) {
-    triggers.push(`Heat stress advisory (${temp.toFixed(1)}°C >= 38°C)`);
-    score += 18;
+  const temp = obs.temperatureC;
+  if (temp !== null) {
+    if (temp >= 42) {
+      triggers.push(`Extreme heat rule crossed (${temp.toFixed(1)}°C >= 42°C system threshold)`);
+      score += 35;
+    } else if (temp >= 38) {
+      triggers.push(`Heat stress advisory (${temp.toFixed(1)}°C >= 38°C)`);
+      score += 18;
+    }
   }
 
   const band = scoreToRiskBand(Math.min(100, score));
@@ -173,146 +702,265 @@ function evaluateWeatherTriggers(obs: {
   return { triggers, classification: band, explanation };
 }
 
-export async function fetchLiveWeather(lat: number, lng: number, locationName: string): Promise<WeatherObservation> {
+export async function fetchLiveWeather(
+  lat: number,
+  lng: number,
+  locationName: string,
+  options?: { forceRefresh?: boolean; simulateOutage?: boolean }
+): Promise<WeatherObservation> {
   const freshnessLimit = store.state.settings.weatherFreshnessSeconds;
-  // Check recent fresh cached observation within ~2km
-  const cached = store.state.weatherObservations.find(
-    (w) =>
-      haversineKm(w.lat, w.lng, lat, lng) < 2 &&
-      computeFreshness(w.fetchTimestamp, freshnessLimit) === 'fresh'
-  );
-  if (cached) {
-    return {
-      ...cached,
-      freshnessStatus: computeFreshness(cached.fetchTimestamp, freshnessLimit),
-    };
-  }
+  weatherProviderStats.totalRequests += 1;
 
-  const started = Date.now();
-  const url = `https://api.open-meteo.com/v1/forecast?latitude=${lat.toFixed(4)}&longitude=${lng.toFixed(
-    4
-  )}&current=temperature_2m,relative_humidity_2m,apparent_temperature,precipitation,rain,weather_code,wind_speed_10m,wind_direction_10m&hourly=temperature_2m,precipitation,wind_speed_10m&forecast_days=1&timezone=auto`;
+  // Coordinate-rounded deduplication key (~1.1 km grid)
+  const dedupKey = `${lat.toFixed(2)},${lng.toFixed(2)}`;
 
-  let lastErr: unknown = null;
-  for (let attempt = 0; attempt < 2; attempt++) {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 7000);
-    try {
-      const resp = await fetch(url, { signal: controller.signal });
-      clearTimeout(timer);
-      if (!resp.ok) throw new Error(`Open-Meteo HTTP ${resp.status}`);
-      const json = (await resp.json()) as any;
-      const cur = json.current || {};
-      const hourly = json.hourly || {};
-      const forecastSummary: { time: string; tempC: number; precipMm: number; windKmh: number }[] = [];
-      const times: string[] = hourly.time || [];
-      for (let i = 0; i < Math.min(times.length, 12); i += 2) {
-        forecastSummary.push({
-          time: times[i],
-          tempC: Number(hourly.temperature_2m?.[i] ?? 0),
-          precipMm: Number(hourly.precipitation?.[i] ?? 0),
-          windKmh: Number(hourly.wind_speed_10m?.[i] ?? 0),
-        });
-      }
-
-      const rainfallMm = typeof cur.rain === 'number' ? cur.rain : null;
-      const precipitationMm = typeof cur.precipitation === 'number' ? cur.precipitation : null;
-      const windSpeedKmh = typeof cur.wind_speed_10m === 'number' ? cur.wind_speed_10m : null;
-      const temperatureC = typeof cur.temperature_2m === 'number' ? cur.temperature_2m : null;
-
-      const evalRes = evaluateWeatherTriggers({ rainfallMm, precipitationMm, windSpeedKmh, temperatureC });
-      const fetchTimestamp = new Date().toISOString();
-
-      const obs: WeatherObservation = {
-        id: uuidv4(),
-        provider: 'Open-Meteo',
-        sourceType: 'live_api',
-        locationName,
-        lat,
-        lng,
-        temperatureC,
-        feelsLikeC: typeof cur.apparent_temperature === 'number' ? cur.apparent_temperature : null,
-        rainfallMm,
-        precipitationMm,
-        windSpeedKmh,
-        windDirectionDeg: typeof cur.wind_direction_10m === 'number' ? cur.wind_direction_10m : null,
-        humidityPct: typeof cur.relative_humidity_2m === 'number' ? cur.relative_humidity_2m : null,
-        condition: WMO_CODES[Number(cur.weather_code)] || 'Observed Conditions',
-        severeTriggers: evalRes.triggers,
-        riskClassification: evalRes.classification,
-        explanation: evalRes.explanation,
-        dataTimestamp: cur.time ? new Date(cur.time).toISOString() : fetchTimestamp,
-        fetchTimestamp,
-        freshnessLimitSeconds: freshnessLimit,
-        freshnessStatus: 'fresh',
-        forecastSummary,
+  if (!options?.forceRefresh && !options?.simulateOutage) {
+    const cached = store.state.weatherObservations.find(
+      (w) =>
+        haversineKm(w.lat, w.lng, lat, lng) < 2 &&
+        computeFreshness(w.fetchTimestamp, freshnessLimit) === 'fresh' &&
+        w.freshnessStatus !== 'outage'
+    );
+    if (cached) {
+      weatherProviderStats.cacheHits += 1;
+      const ageSec = Math.max(0, Math.round((Date.now() - new Date(cached.fetchTimestamp).getTime()) / 1000));
+      const fStatus = computeFreshness(cached.fetchTimestamp, freshnessLimit);
+      return {
+        ...cached,
+        freshnessStatus: fStatus,
+        freshnessCode: toWeatherFreshnessCode(fStatus, cached.dataQuality),
+        cacheAgeSeconds: ageSec,
       };
+    }
 
-      store.state.weatherObservations.unshift(obs);
-      if (store.state.weatherObservations.length > 60) {
-        store.state.weatherObservations.length = 60;
-      }
-      store.updateIntegrationHealth('int-weather', {
-        status: 'healthy',
-        lastSuccessAt: fetchTimestamp,
-        lastError: null,
-        latencyMs: Date.now() - started,
-      });
-      store.save();
-      return obs;
-    } catch (err) {
-      clearTimeout(timer);
-      lastErr = err;
-      await new Promise((r) => setTimeout(r, 350 * (attempt + 1)));
+    const existingPromise = weatherInFlight.get(dedupKey);
+    if (existingPromise) {
+      weatherProviderStats.dedupedHits += 1;
+      return existingPromise;
     }
   }
 
-  // Graceful fallback to last stored observation (explicitly marked stale!)
-  store.updateIntegrationHealth('int-weather', {
-    status: 'degraded',
-    lastError: lastErr instanceof Error ? lastErr.message : 'Weather provider timeout',
-  });
+  const runFetch = async (): Promise<WeatherObservation> => {
+    const started = Date.now();
+    const url = `https://api.open-meteo.com/v1/forecast?latitude=${lat.toFixed(4)}&longitude=${lng.toFixed(
+      4
+    )}&current=temperature_2m,relative_humidity_2m,apparent_temperature,precipitation,rain,weather_code,wind_speed_10m,wind_gusts_10m,wind_direction_10m,surface_pressure&hourly=temperature_2m,precipitation,precipitation_probability,wind_speed_10m&daily=temperature_2m_max,temperature_2m_min,precipitation_sum,wind_speed_10m_max&forecast_days=3&timezone=auto`;
 
-  const lastKnown = store.state.weatherObservations.find((w) => haversineKm(w.lat, w.lng, lat, lng) < 25);
-  if (lastKnown) {
+    let lastErr: unknown = null;
+    if (!options?.simulateOutage) {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 7000);
+        try {
+          const resp = await fetch(url, { signal: controller.signal });
+          clearTimeout(timer);
+          if (!resp.ok) throw new Error(`Open-Meteo HTTP ${resp.status}`);
+          const json = (await resp.json()) as any;
+          const cur = json.current || {};
+          const hourly = json.hourly || {};
+          const daily = json.daily || {};
+
+          const forecastSummary: WeatherObservation['forecastSummary'] = [];
+          const times: string[] = hourly.time || [];
+          for (let i = 0; i < Math.min(times.length, 24); i += 2) {
+            forecastSummary.push({
+              time: times[i],
+              tempC: typeof hourly.temperature_2m?.[i] === 'number' ? hourly.temperature_2m[i] : null,
+              precipMm: typeof hourly.precipitation?.[i] === 'number' ? hourly.precipitation[i] : null,
+              windKmh: typeof hourly.wind_speed_10m?.[i] === 'number' ? hourly.wind_speed_10m[i] : null,
+              precipProbPct:
+                typeof hourly.precipitation_probability?.[i] === 'number'
+                  ? hourly.precipitation_probability[i]
+                  : null,
+            });
+          }
+
+          const dailyForecast: NonNullable<WeatherObservation['dailyForecast']> = [];
+          const dailyDates: string[] = daily.time || [];
+          for (let i = 0; i < Math.min(dailyDates.length, 3); i++) {
+            dailyForecast.push({
+              date: dailyDates[i],
+              tempMaxC: typeof daily.temperature_2m_max?.[i] === 'number' ? daily.temperature_2m_max[i] : null,
+              tempMinC: typeof daily.temperature_2m_min?.[i] === 'number' ? daily.temperature_2m_min[i] : null,
+              precipSumMm: typeof daily.precipitation_sum?.[i] === 'number' ? daily.precipitation_sum[i] : null,
+              windMaxKmh: typeof daily.wind_speed_10m_max?.[i] === 'number' ? daily.wind_speed_10m_max[i] : null,
+            });
+          }
+
+          const rainfallMm = typeof cur.rain === 'number' && Number.isFinite(cur.rain) ? cur.rain : null;
+          const precipitationMm =
+            typeof cur.precipitation === 'number' && Number.isFinite(cur.precipitation) ? cur.precipitation : null;
+          const windSpeedKmh =
+            typeof cur.wind_speed_10m === 'number' && Number.isFinite(cur.wind_speed_10m) ? cur.wind_speed_10m : null;
+          const windGustKmh =
+            typeof cur.wind_gusts_10m === 'number' && Number.isFinite(cur.wind_gusts_10m) ? cur.wind_gusts_10m : null;
+          const temperatureC =
+            typeof cur.temperature_2m === 'number' && Number.isFinite(cur.temperature_2m) ? cur.temperature_2m : null;
+          const pressureHpa =
+            typeof cur.surface_pressure === 'number' && Number.isFinite(cur.surface_pressure)
+              ? cur.surface_pressure
+              : null;
+          const weatherCode = typeof cur.weather_code === 'number' ? cur.weather_code : null;
+
+          // Validate physical plausibility
+          const isPhysicallyInvalid =
+            (temperatureC !== null && (temperatureC < -90 || temperatureC > 65)) ||
+            (windSpeedKmh !== null && (windSpeedKmh < 0 || windSpeedKmh > 450)) ||
+            (rainfallMm !== null && rainfallMm < 0);
+
+          const evalRes = evaluateWeatherTriggers({
+            rainfallMm,
+            precipitationMm,
+            windSpeedKmh,
+            windGustKmh,
+            temperatureC,
+          });
+          const fetchTimestamp = new Date().toISOString();
+          const dataQuality: WeatherObservation['dataQuality'] = isPhysicallyInvalid
+            ? 'invalid'
+            : temperatureC !== null && windSpeedKmh !== null
+            ? 'valid'
+            : 'partial';
+
+          const obs: WeatherObservation = {
+            id: uuidv4(),
+            provider: 'Open-Meteo',
+            sourceType: 'live_api',
+            locationName,
+            lat,
+            lng,
+            temperatureC,
+            feelsLikeC: typeof cur.apparent_temperature === 'number' ? cur.apparent_temperature : null,
+            rainfallMm,
+            precipitationMm,
+            windSpeedKmh,
+            windGustKmh,
+            windDirectionDeg: typeof cur.wind_direction_10m === 'number' ? cur.wind_direction_10m : null,
+            humidityPct: typeof cur.relative_humidity_2m === 'number' ? cur.relative_humidity_2m : null,
+            pressureHpa,
+            weatherCode,
+            condition: weatherCode !== null ? WMO_CODES[weatherCode] || 'Observed Conditions' : 'Observed Conditions',
+            severeTriggers: evalRes.triggers,
+            riskClassification: evalRes.classification,
+            explanation: evalRes.explanation,
+            dataTimestamp: cur.time ? new Date(cur.time).toISOString() : fetchTimestamp,
+            fetchTimestamp,
+            freshnessLimitSeconds: freshnessLimit,
+            freshnessStatus: isPhysicallyInvalid ? 'partial' : 'fresh',
+            freshnessCode: isPhysicallyInvalid ? 'INVALID' : 'FRESH',
+            cacheAgeSeconds: 0,
+            dataQuality,
+            forecastSummary,
+            dailyForecast,
+          };
+
+          obs.weatherRisk = calculateGeneralEnvironmentalRisk(obs);
+
+          store.state.weatherObservations.unshift(obs);
+          if (store.state.weatherObservations.length > 80) {
+            store.state.weatherObservations.length = 80;
+          }
+          const latency = Date.now() - started;
+          weatherProviderStats.lastSuccessAt = fetchTimestamp;
+          weatherProviderStats.lastError = null;
+          weatherProviderStats.lastLatencyMs = latency;
+
+          store.updateIntegrationHealth('int-weather', {
+            status: 'healthy',
+            lastSuccessAt: fetchTimestamp,
+            lastError: null,
+            latencyMs: latency,
+          });
+          store.save();
+          return obs;
+        } catch (err) {
+          clearTimeout(timer);
+          lastErr = err;
+          await new Promise((r) => setTimeout(r, 300 * (attempt + 1)));
+        }
+      }
+    } else {
+      lastErr = new Error('Simulated weather provider outage for resilience verification');
+    }
+
+    // Graceful fallback to last stored observation (explicitly marked STALE!)
+    const errMsg = lastErr instanceof Error ? lastErr.message : 'Weather provider timeout';
+    weatherProviderStats.failedRequests += 1;
+    weatherProviderStats.lastFailureAt = new Date().toISOString();
+    weatherProviderStats.lastError = errMsg;
+
+    store.updateIntegrationHealth('int-weather', {
+      status: 'degraded',
+      lastError: errMsg,
+    });
+
+    const lastKnown = store.state.weatherObservations.find(
+      (w) => haversineKm(w.lat, w.lng, lat, lng) < 25 && w.freshnessStatus !== 'outage'
+    );
+    if (lastKnown) {
+      const ageSec = Math.max(0, Math.round((Date.now() - new Date(lastKnown.fetchTimestamp).getTime()) / 1000));
+      return {
+        ...lastKnown,
+        sourceType: 'cached_fallback',
+        freshnessStatus: 'stale',
+        freshnessCode: 'STALE',
+        cacheAgeSeconds: ageSec,
+        unavailableNotice: WEATHER_UNAVAILABLE_NOTICE,
+        explanation: `${WEATHER_UNAVAILABLE_NOTICE} Last cached reading from ${lastKnown.fetchTimestamp} (STALE).`,
+      };
+    }
+
+    const now = new Date().toISOString();
     return {
-      ...lastKnown,
+      id: uuidv4(),
+      provider: 'Open-Meteo (Unavailable)',
       sourceType: 'cached_fallback',
-      freshnessStatus: 'stale',
-      explanation: `Provider unreachable; showing last cached observation from ${lastKnown.fetchTimestamp} (STALE).`,
+      locationName,
+      lat,
+      lng,
+      temperatureC: null,
+      feelsLikeC: null,
+      rainfallMm: null,
+      precipitationMm: null,
+      windSpeedKmh: null,
+      windGustKmh: null,
+      windDirectionDeg: null,
+      humidityPct: null,
+      pressureHpa: null,
+      weatherCode: null,
+      condition: 'DATA NOT AVAILABLE',
+      severeTriggers: [],
+      riskClassification: 'Guarded',
+      explanation: WEATHER_UNAVAILABLE_NOTICE,
+      unavailableNotice: WEATHER_UNAVAILABLE_NOTICE,
+      dataTimestamp: now,
+      fetchTimestamp: now,
+      freshnessLimitSeconds: freshnessLimit,
+      freshnessStatus: 'outage',
+      freshnessCode: 'UNAVAILABLE',
+      cacheAgeSeconds: 0,
+      dataQuality: 'unavailable',
+      weatherRisk: calculateGeneralEnvironmentalRisk(null),
+      forecastSummary: [],
+      dailyForecast: [],
     };
-  }
-
-  const now = new Date().toISOString();
-  return {
-    id: uuidv4(),
-    provider: 'Open-Meteo (Unavailable)',
-    sourceType: 'cached_fallback',
-    locationName,
-    lat,
-    lng,
-    temperatureC: null,
-    feelsLikeC: null,
-    rainfallMm: null,
-    precipitationMm: null,
-    windSpeedKmh: null,
-    windDirectionDeg: null,
-    humidityPct: null,
-    condition: 'DATA NOT AVAILABLE',
-    severeTriggers: [],
-    riskClassification: 'Guarded',
-    explanation: 'Weather provider unreachable and no prior cached observation exists for this location.',
-    dataTimestamp: now,
-    fetchTimestamp: now,
-    freshnessLimitSeconds: freshnessLimit,
-    freshnessStatus: 'outage',
-    forecastSummary: [],
   };
+
+  const promise = runFetch().finally(() => {
+    weatherInFlight.delete(dedupKey);
+  });
+  if (!options?.simulateOutage) {
+    weatherInFlight.set(dedupKey, promise);
+  }
+  return promise;
 }
 
 // ============================================================================
-// 4. DETERMINISTIC RISK INTELLIGENCE ENGINE (0–100, Transparent & Auditable)
+// 4. DETERMINISTIC INCIDENT RISK SCORING ENGINE v2.0 + RISK CHANGE DETECTION
 // ============================================================================
+
+export const RISK_ENGINE_VERSION = 'risk-det-v2.0';
+export const RISK_RULE_VERSION = 'phase3-risk-rules-v2.0';
 
 export function scoreToRiskBand(score: number): RiskBand {
   if (score >= 80) return 'Critical';
@@ -323,16 +971,104 @@ export function scoreToRiskBand(score: number): RiskBand {
 }
 
 const SEVERITY_BASE: Record<Severity, number> = {
-  low: 25,
-  medium: 52,
-  high: 76,
+  low: 20,
+  medium: 48,
+  high: 75,
   critical: 95,
 };
 
+export interface ComputeRiskOptions {
+  assessmentSource?: RiskAssessment['assessmentSource'];
+  assessor?: string;
+  previousAssessment?: RiskAssessment | null;
+  ignoreNearestWarehouse?: boolean;
+  customWeights?: Partial<typeof DEFAULT_RISK_WEIGHTS>;
+}
+
+export function detectRiskChange(
+  previous: RiskAssessment | null | undefined,
+  current: RiskAssessment
+): RiskChangeComparison {
+  if (!previous) {
+    return {
+      previousAssessmentId: null,
+      previousScore: null,
+      currentScore: current.overallScore,
+      scoreDelta: null,
+      previousBand: null,
+      currentBand: current.band === 'Insufficient Data' ? null : current.band,
+      bandChanged: false,
+      criticalThresholdCrossed: current.band === 'Critical',
+      significantJump: false,
+      confidenceDeteriorated: false,
+      changeDrivers: ['Initial deterministic baseline assessment recorded.'],
+    };
+  }
+
+  const prevScore = previous.overallScore;
+  const currScore = current.overallScore;
+  const scoreDelta =
+    prevScore !== null && currScore !== null ? Math.round((currScore - prevScore) * 10) / 10 : null;
+  const prevBand = previous.band === 'Insufficient Data' ? null : previous.band;
+  const currBand = current.band === 'Insufficient Data' ? null : current.band;
+  const bandChanged = prevBand !== currBand;
+  const criticalThresholdCrossed = prevBand !== 'Critical' && currBand === 'Critical';
+  const significantJump = scoreDelta !== null && scoreDelta >= 15;
+  const confidenceDeteriorated = current.confidenceScore < previous.confidenceScore - 0.12;
+
+  const changeDrivers: string[] = [];
+  for (const cf of current.factors) {
+    const pf = previous.factors.find((f) => f.key === cf.key);
+    if (!pf) continue;
+    if (pf.missing && !cf.missing) {
+      changeDrivers.push(`${cf.label} telemetry became available (${cf.normalizedScore}/100)`);
+    } else if (!pf.missing && cf.missing) {
+      changeDrivers.push(`${cf.label} telemetry became unavailable (confidence reduced)`);
+    } else if (
+      pf.normalizedScore !== null &&
+      cf.normalizedScore !== null &&
+      Math.abs(cf.normalizedScore - pf.normalizedScore) >= 5
+    ) {
+      const diff = cf.normalizedScore - pf.normalizedScore;
+      changeDrivers.push(
+        `${cf.label} ${diff > 0 ? 'increased' : 'decreased'} by ${Math.abs(diff)} pts (${pf.normalizedScore} → ${cf.normalizedScore})`
+      );
+    }
+  }
+
+  if (changeDrivers.length === 0) {
+    changeDrivers.push(
+      scoreDelta === 0 || scoreDelta === null
+        ? 'No material change across scored risk dimensions.'
+        : `Overall risk shifted by ${scoreDelta > 0 ? '+' : ''}${scoreDelta} points.`
+    );
+  }
+
+  return {
+    previousAssessmentId: previous.id,
+    previousScore: prevScore,
+    currentScore: currScore,
+    scoreDelta,
+    previousBand: prevBand,
+    currentBand: currBand,
+    bandChanged,
+    criticalThresholdCrossed,
+    significantJump,
+    confidenceDeteriorated,
+    changeDrivers,
+  };
+}
+
 export function computeDeterministicRisk(
   incident: Incident,
-  weather: WeatherObservation | null
+  weather: WeatherObservation | null,
+  options?: ComputeRiskOptions
 ): RiskAssessment {
+  const weights = {
+    ...(store.state.settings.riskWeights || DEFAULT_RISK_WEIGHTS),
+    ...(options?.customWeights || {}),
+  };
+
   const modeInventory = store.state.inventory.filter((i) => i.mode === incident.mode);
   const shortageCount = modeInventory.filter((i) => i.availableQty < i.minStock).length;
   const openRequests = store.state.reliefRequests.filter(
@@ -341,92 +1077,240 @@ export function computeDeterministicRisk(
 
   const missingFactors: string[] = [];
 
-  // 1. Incident Severity (0–100)
-  const severityNorm = SEVERITY_BASE[incident.severity];
-
-  // 2. Environmental Risk (Weather Rainfall + Wind + Temp)
-  let envNorm: number | null = null;
-  if (weather && weather.freshnessStatus !== 'outage' && weather.freshnessStatus !== 'missing') {
-    const rain = Math.max(weather.rainfallMm ?? 0, weather.precipitationMm ?? 0);
-    const wind = weather.windSpeedKmh ?? 0;
-    const temp = weather.temperatureC ?? 25;
-    const rainScore = Math.min(100, (rain / 35) * 100);
-    const windScore = Math.min(100, (wind / 85) * 100);
-    const heatScore = temp > 34 ? Math.min(100, ((temp - 34) / 12) * 100) : 15;
-    envNorm = Math.round(Math.max(rainScore, windScore, heatScore) * 0.7 + ((rainScore + windScore + heatScore) / 3) * 0.3);
+  // 1. SEVERITY_RISK (0.25)
+  let severityNorm: number | null = null;
+  if (incident.severity && SEVERITY_BASE[incident.severity] !== undefined) {
+    severityNorm = incident.severityLevel
+      ? Math.min(100, Math.round(incident.severityLevel * 19))
+      : SEVERITY_BASE[incident.severity];
   } else {
+    missingFactors.push('Incident Severity Level');
+  }
+
+  // 2. ENVIRONMENTAL_RISK (0.20) — powered by modular incident-type weather risk calculator
+  const weatherRisk = calculateIncidentWeatherRisk(incident.type, weather);
+  const envNorm: number | null = weatherRisk.score;
+  if (envNorm === null) {
     missingFactors.push('Live Meteorological Telemetry (Weather Provider Unavailable)');
   }
 
-  // 3. Human Impact Risk (Population + Vulnerability)
-  const popNorm = Math.min(100, Math.round((Math.log10(Math.max(1, incident.peopleAffected) + 1) / 4.2) * 100));
-  const vulnRatio =
-    incident.peopleAffected > 0
-      ? Math.min(1, incident.vulnerablePopulation / incident.peopleAffected)
-      : 0;
-  const vulnNorm = Math.min(100, Math.round(vulnRatio * 180 + (incident.vulnerablePopulation > 500 ? 30 : 10)));
-  const humanImpactRisk = Math.round(popNorm * 0.6 + vulnNorm * 0.4);
+  // 3. HUMAN_IMPACT_RISK (0.20) — never convert missing/unreported population into false 0 when unknown
+  let humanImpactRisk: number | null = null;
+  if (typeof incident.peopleAffected === 'number' && Number.isFinite(incident.peopleAffected) && incident.peopleAffected > 0) {
+    humanImpactRisk = Math.min(
+      100,
+      Math.round((Math.log10(incident.peopleAffected + 1) / 4.2) * 100)
+    );
+  } else {
+    missingFactors.push('Verified Affected Population Count');
+  }
 
-  // 4. Infrastructure Risk
-  const infraTypes = ['power_failure', 'infrastructure_failure', 'flash_flood', 'flood', 'earthquake', 'cyclone'];
-  const infrastructureRisk = Math.min(
-    100,
-    Math.round(severityNorm * 0.65 + (infraTypes.includes(incident.type) ? 28 : 10) + Math.min(15, incident.estimatedImpactAreaKm2))
-  );
+  // 4. VULNERABILITY_RISK (0.15)
+  let vulnerabilityRisk: number | null = null;
+  if (
+    typeof incident.vulnerablePopulation === 'number' &&
+    Number.isFinite(incident.vulnerablePopulation) &&
+    incident.vulnerablePopulation > 0
+  ) {
+    const ratio =
+      incident.peopleAffected > 0
+        ? Math.min(1, incident.vulnerablePopulation / incident.peopleAffected)
+        : 0.35;
+    vulnerabilityRisk = Math.min(
+      100,
+      Math.round(ratio * 165 + Math.min(40, Math.log10(incident.vulnerablePopulation + 1) * 14))
+    );
+  } else if (incident.peopleAffected > 0) {
+    // Population known but vulnerable cohort not assessed yet
+    missingFactors.push('Vulnerable Population Assessment');
+  } else {
+    missingFactors.push('Vulnerable Population Assessment');
+  }
 
-  // 5. Supply Risk (Shortages + Unfulfilled Demand)
-  const supplyRisk = Math.min(100, Math.round(25 + shortageCount * 18 + openRequests.length * 14));
-
-  // 6. Access Risk
-  const nearestWh = findNearestWarehouses(incident.lat, incident.lng, incident.mode, 1)[0];
-  let accessRisk = 50;
+  // 5. ACCESS_RISK (0.10)
+  const nearestWh = options?.ignoreNearestWarehouse
+    ? undefined
+    : findNearestWarehouses(incident.lat, incident.lng, incident.mode, 1)[0];
+  let accessRisk: number | null = null;
   if (nearestWh) {
     accessRisk = Math.min(
       100,
       Math.round(
-        (nearestWh.distanceKm / 120) * 65 +
-          (nearestWh.warehouse.accessibility === 'restricted' ? 35 : nearestWh.warehouse.accessibility === 'moderate' ? 20 : 8) +
-          (['flood', 'flash_flood', 'landslide'].includes(incident.type) ? 20 : 0)
+        (nearestWh.distanceKm / 120) * 58 +
+          (nearestWh.warehouse.accessibility === 'restricted'
+            ? 35
+            : nearestWh.warehouse.accessibility === 'moderate'
+            ? 20
+            : 8) +
+          (['flood', 'flash_flood', 'landslide', 'cyclone'].includes(incident.type) ? 20 : 0)
       )
     );
   } else {
-    missingFactors.push('Nearest Operational Warehouse Coordinates');
+    missingFactors.push('Nearest Operational Warehouse / Access Telemetry');
   }
 
+  // 6. INFRASTRUCTURE_RISK (0.10)
+  let infrastructureRisk: number | null = null;
+  const infraTypes: IncidentType[] = [
+    'power_failure',
+    'infrastructure_failure',
+    'flash_flood',
+    'flood',
+    'earthquake',
+    'cyclone',
+    'chemical_incident',
+  ];
+  const hasArea = typeof incident.estimatedImpactAreaKm2 === 'number' && incident.estimatedImpactAreaKm2 > 0;
+  const hasInfraList = Array.isArray(incident.infrastructureAffected) && incident.infrastructureAffected.length > 0;
+  if (severityNorm !== null && (hasArea || hasInfraList || infraTypes.includes(incident.type))) {
+    infrastructureRisk = Math.min(
+      100,
+      Math.round(
+        severityNorm * 0.52 +
+          (infraTypes.includes(incident.type) ? 26 : 10) +
+          Math.min(16, (incident.estimatedImpactAreaKm2 || 0) * 1.1) +
+          (hasInfraList ? Math.min(18, incident.infrastructureAffected!.length * 6) : 0)
+      )
+    );
+  } else {
+    missingFactors.push('Infrastructure Impact & Footprint Data');
+  }
+
+  // Auxiliary operational supply pressure metric (kept for analytics continuity)
+  const supplyRisk = Math.min(100, Math.round(20 + shortageCount * 16 + openRequests.length * 14));
+
   const factors: RiskFactorValue[] = [
-    { key: 'incident_severity', label: 'Incident Severity', rawValue: incident.severity, normalizedScore: severityNorm, weight: 0.25, missing: false },
+    {
+      key: 'severity',
+      label: 'Incident Severity',
+      rawValue: severityNorm !== null ? `${incident.severity} (Level ${incident.severityLevel ?? severityToLevel(incident.severity)})` : null,
+      normalizedScore: severityNorm,
+      weight: weights.severity,
+      missing: severityNorm === null,
+      source: 'incident_record',
+    },
     {
       key: 'environmental',
-      label: 'Environmental Exposure',
-      rawValue: weather && envNorm !== null ? `${weather.condition} (${weather.rainfallMm ?? 0}mm, ${weather.windSpeedKmh ?? 0}km/h)` : null,
+      label: 'Environmental / Weather Exposure',
+      rawValue:
+        weather && envNorm !== null
+          ? `${weather.condition} (${weather.rainfallMm ?? 0} mm/h, ${weather.windSpeedKmh ?? 0} km/h, ${weather.temperatureC ?? 'N/A'}°C)`
+          : null,
       normalizedScore: envNorm,
-      weight: 0.2,
+      weight: weights.environmental,
       missing: envNorm === null,
+      source: weather?.provider || 'weather_unavailable',
     },
-    { key: 'human_impact', label: 'Human Impact & Vulnerability', rawValue: `${incident.peopleAffected} affected (${incident.vulnerablePopulation} vulnerable)`, normalizedScore: humanImpactRisk, weight: 0.22, missing: false },
-    { key: 'infrastructure', label: 'Infrastructure Exposure', rawValue: `${incident.type} (${incident.estimatedImpactAreaKm2} km²)`, normalizedScore: infrastructureRisk, weight: 0.13, missing: false },
-    { key: 'supply_shortage', label: 'Supply Deficit Pressure', rawValue: `${shortageCount} shortages, ${openRequests.length} open requests`, normalizedScore: supplyRisk, weight: 0.1, missing: false },
-    { key: 'access_disruption', label: 'Access & Distance Risk', rawValue: nearestWh ? `${nearestWh.distanceKm} km to nearest depot` : null, normalizedScore: accessRisk, weight: 0.1, missing: !nearestWh },
+    {
+      key: 'human_impact',
+      label: 'Human Impact & Population',
+      rawValue: humanImpactRisk !== null ? `${incident.peopleAffected} people affected` : null,
+      normalizedScore: humanImpactRisk,
+      weight: weights.humanImpact,
+      missing: humanImpactRisk === null,
+      source: 'incident_record',
+    },
+    {
+      key: 'vulnerability',
+      label: 'Vulnerable Population Exposure',
+      rawValue:
+        vulnerabilityRisk !== null
+          ? `${incident.vulnerablePopulation} vulnerable${
+              incident.peopleAffected > 0
+                ? ` (${((incident.vulnerablePopulation / incident.peopleAffected) * 100).toFixed(1)}%)`
+                : ''
+            }`
+          : null,
+      normalizedScore: vulnerabilityRisk,
+      weight: weights.vulnerability,
+      missing: vulnerabilityRisk === null,
+      source: 'incident_record',
+    },
+    {
+      key: 'access',
+      label: 'Access & Route Disruption',
+      rawValue: nearestWh ? `${nearestWh.distanceKm} km to ${nearestWh.warehouse.name}` : null,
+      normalizedScore: accessRisk,
+      weight: weights.access,
+      missing: accessRisk === null,
+      source: 'geospatial_engine',
+    },
+    {
+      key: 'infrastructure',
+      label: 'Infrastructure Exposure',
+      rawValue:
+        infrastructureRisk !== null
+          ? `${incident.type} (${incident.estimatedImpactAreaKm2} km²${
+              hasInfraList ? `, ${incident.infrastructureAffected!.join(', ')}` : ''
+            })`
+          : null,
+      normalizedScore: infrastructureRisk,
+      weight: weights.infrastructure,
+      missing: infrastructureRisk === null,
+      source: 'incident_record',
+    },
   ];
 
-  // Re-normalize weights across present factors ONLY (never silently treat missing as 0!)
   const presentFactors = factors.filter((f) => !f.missing && f.normalizedScore !== null);
-  const weightSum = presentFactors.reduce((acc, f) => acc + f.weight, 0) || 1;
-  const overallScore = Math.round(
-    presentFactors.reduce((acc, f) => acc + ((f.normalizedScore ?? 0) * f.weight) / weightSum, 0)
-  );
-  const band = scoreToRiskBand(overallScore);
-  const confidenceScore = Math.round((presentFactors.length / factors.length) * (incident.verificationStatus === 'verified' ? 0.95 : 0.72) * 100) / 100;
+  const weightSum = presentFactors.reduce((acc, f) => acc + f.weight, 0);
+  const totalWeight = factors.reduce((acc, f) => acc + f.weight, 0) || 1;
+  const dataCompletenessPct = Math.round((weightSum / totalWeight) * 100);
 
-  return {
+  // Strict Phase 3 Missing-Data Policy:
+  // If less than 40% of weighted factors (or fewer than 2 factors) are present, refuse to fabricate a score!
+  const insufficientData = presentFactors.length < 2 || dataCompletenessPct < 40;
+  const assessmentStatus: RiskAssessmentStatus = insufficientData
+    ? 'INSUFFICIENT_DATA'
+    : missingFactors.length === 0
+    ? 'COMPLETE'
+    : 'PARTIAL';
+
+  const overallScore = insufficientData
+    ? null
+    : Math.min(
+        100,
+        Math.max(
+          0,
+          Math.round(
+            presentFactors.reduce((acc, f) => acc + ((f.normalizedScore ?? 0) * f.weight) / weightSum, 0)
+          )
+        )
+      );
+
+  const band: RiskAssessment['band'] =
+    overallScore === null ? 'Insufficient Data' : scoreToRiskBand(overallScore);
+
+  const verificationFactor =
+    incident.verificationStatus === 'verified'
+      ? 0.96
+      : incident.verificationStatus === 'pending'
+      ? 0.78
+      : 0.68;
+  const freshnessPenalty = weather?.freshnessCode === 'STALE' ? 0.88 : 1;
+  const confidenceScore = insufficientData
+    ? Math.round((dataCompletenessPct / 100) * 0.4 * 100) / 100
+    : Math.round((dataCompletenessPct / 100) * verificationFactor * freshnessPenalty * 100) / 100;
+
+  const explanation = insufficientData
+    ? `INSUFFICIENT DATA FOR RELIABLE RISK ASSESSMENT — Only ${presentFactors.length}/${factors.length} weighted factors available (${dataCompletenessPct}% completeness). Missing: ${missingFactors.join(', ')}. Collect field or weather data before operational scoring.`
+    : `Deterministic system classification (${band}, ${overallScore}/100, ${assessmentStatus}, ${dataCompletenessPct}% data completeness) calculated from ${presentFactors.length}/${factors.length} verified inputs.${
+        missingFactors.length > 0 ? ` INCOMPLETE DATA WARNING: Missing ${missingFactors.join(', ')}.` : ''
+      } Not an official government disaster declaration.`;
+
+  const assessment: RiskAssessment = {
     id: uuidv4(),
     incidentId: incident.id,
     incidentTitle: incident.title,
-    calculationVersion: 'risk-det-v1.2',
+    calculationVersion: RISK_ENGINE_VERSION,
+    ruleVersion: RISK_RULE_VERSION,
     overallScore,
     band,
-    environmentalRisk: envNorm ?? severityNorm,
+    assessmentStatus,
+    dataCompletenessPct,
+    severityRisk: severityNorm,
+    environmentalRisk: envNorm,
     humanImpactRisk,
+    vulnerabilityRisk,
     infrastructureRisk,
     supplyRisk,
     accessRisk,
@@ -434,14 +1318,19 @@ export function computeDeterministicRisk(
     missingFactors,
     incompleteDataWarning: missingFactors.length > 0,
     confidenceScore,
+    assessmentSource: options?.assessmentSource || 'manual',
+    assessor: options?.assessor || 'Deterministic Risk Engine v2.0',
     weatherObservationId: weather?.id,
+    previousAssessmentId: options?.previousAssessment?.id || null,
+    riskChange: null,
     sourceIds: [incident.id, ...(weather ? [weather.id] : []), ...(nearestWh ? [nearestWh.warehouse.id] : [])],
-    explanation: `System operational classification (${band}, ${overallScore}/100) calculated deterministically from ${presentFactors.length}/${factors.length} verified inputs.${
-      missingFactors.length > 0 ? ` INCOMPLETE DATA WARNING: Missing ${missingFactors.join(', ')}.` : ''
-    } Not an official government disaster declaration.`,
+    explanation,
     mode: incident.mode,
     createdAt: new Date().toISOString(),
   };
+
+  assessment.riskChange = detectRiskChange(options?.previousAssessment, assessment);
+  return assessment;
 }
 
 // ============================================================================

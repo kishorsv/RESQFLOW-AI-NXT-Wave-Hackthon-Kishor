@@ -11,6 +11,7 @@ import type {
   Dispatch,
   DispatchStatus,
   Incident,
+  IncidentReportRecord,
   IncidentStatus,
   InventoryStock,
   ReliefRequest,
@@ -19,16 +20,21 @@ import type {
   Warehouse,
 } from './src/shared/types.ts';
 import {
+  analyzeCoordinates,
+  calculateIncidentWeatherRisk,
   calculatePriority,
-  computeDeterministicRisk,
   computeFreshness,
   computeOperationalPredictions,
-  detectPossibleDuplicates,
+  detectDetailedDuplicates,
   fetchLiveWeather,
   findNearestWarehouses,
   generateAllocationRecommendation,
+  getWeatherProviderStatus,
   haversineKm,
+  isValidIncidentTransition,
+  levelToSeverity,
   optimizeRoute,
+  severityToLevel,
   validateCoordinates,
 } from './server/engines.ts';
 import { eventBus } from './server/events.ts';
@@ -38,11 +44,17 @@ import {
   generateMusic,
   generateOrAnimateVideo,
   generateOrEditImage,
+  generateRiskExplanation,
   generateSpeech,
   runCommandChat,
   runStructuredAgent,
   transcribeAudio,
 } from './server/gemini.ts';
+import {
+  getReassessmentStats,
+  reassessIncidentNow,
+  scheduleAutomaticReassessment,
+} from './server/intelligence.ts';
 import { attachActor, AuthedRequest, rateLimit, requirePermission } from './server/rbac.ts';
 import { store } from './server/store.ts';
 
@@ -210,7 +222,32 @@ api.get('/health/workers', (_req, res) => {
       { name: 'weather-freshness-evaluator', status: 'running', intervalSec: 300 },
       { name: 'shortage-alert-deduplicator', status: 'running', intervalSec: 60 },
       { name: 'event-outbox-dispatcher', status: 'running', mode: 'post-persistence' },
+      { name: 'automatic-risk-reassessment-coordinator', status: 'running', mode: 'event-driven-debounced' },
     ],
+    reassessmentCoordinator: getReassessmentStats(),
+    timestamp: new Date().toISOString(),
+  });
+});
+
+api.get('/health/weather', (_req, res) => {
+  res.json({
+    ...getWeatherProviderStatus(),
+    timestamp: new Date().toISOString(),
+  });
+});
+
+api.get('/health/ai', (_req, res) => {
+  const health = store.state.integrations.find((i) => i.id === 'int-gemini');
+  res.json({
+    configured: Boolean(process.env.GEMINI_API_KEY),
+    status: health?.status || (process.env.GEMINI_API_KEY ? 'healthy' : 'unconfigured'),
+    defaultRiskModel: 'gemini-4-hydrogen',
+    totalBriefingsGenerated: store.state.aiRiskAnalyses.length,
+    totalAgentTasks: store.state.aiTasks.length,
+    lastSuccessAt: health?.lastSuccessAt || null,
+    lastError: health?.lastError || null,
+    latencyMs: health?.latencyMs || null,
+    humanReviewRequired: true,
     timestamp: new Date().toISOString(),
   });
 });
@@ -219,56 +256,160 @@ api.get('/health/workers', (_req, res) => {
 // 2. INCIDENTS CRUD + LIFECYCLE WORKFLOWS
 // ============================================================================
 
+const INCIDENT_TYPE_ENUM = z.enum([
+  'flood',
+  'flash_flood',
+  'landslide',
+  'cyclone',
+  'severe_storm',
+  'heatwave',
+  'wildfire',
+  'earthquake',
+  'infrastructure_failure',
+  'water_shortage',
+  'power_failure',
+  'chemical_incident',
+  'other',
+]);
+
 const IncidentCreateSchema = z.object({
   title: z.string().min(3).max(200),
   description: z.string().min(5).max(3000),
-  type: z.enum([
-    'flood',
-    'flash_flood',
-    'landslide',
-    'cyclone',
-    'severe_storm',
-    'heatwave',
-    'wildfire',
-    'earthquake',
-    'infrastructure_failure',
-    'water_shortage',
-    'power_failure',
-    'chemical_incident',
-    'other',
-  ]),
-  severity: z.enum(['low', 'medium', 'high', 'critical']),
+  type: INCIDENT_TYPE_ENUM,
+  severity: z.enum(['low', 'medium', 'high', 'critical']).optional(),
+  severityLevel: z.number().int().min(1).max(5).optional(),
   lat: z.number().min(-90).max(90),
   lng: z.number().min(-180).max(180),
   address: z.string().min(2).max(250),
   region: z.string().min(2).max(120),
+  district: z.string().max(120).optional(),
+  state: z.string().max(120).optional(),
+  country: z.string().max(120).optional(),
+  incidentStartTime: z.string().optional(),
   source: z.string().default('Command Desk'),
+  sourceType: z.enum(['citizen', 'field_responder', 'agency', 'sensor', 'command_desk']).default('command_desk'),
   peopleAffected: z.number().int().min(0).default(0),
+  familiesAffected: z.number().int().min(0).optional(),
   vulnerablePopulation: z.number().int().min(0).default(0),
   estimatedImpactAreaKm2: z.number().min(0).default(1),
+  infrastructureAffected: z.array(z.string()).default([]),
   immediateNeeds: z.array(z.string()).default([]),
+  evidenceUrls: z.array(z.string()).default([]),
   assignedTeam: z.string().default('Unassigned'),
   mode: z.enum(['operational', 'demo']).default('demo'),
 });
 
+const IncidentPatchSchema = z.object({
+  title: z.string().min(3).max(200).optional(),
+  description: z.string().min(5).max(3000).optional(),
+  type: INCIDENT_TYPE_ENUM.optional(),
+  severity: z.enum(['low', 'medium', 'high', 'critical']).optional(),
+  severityLevel: z.number().int().min(1).max(5).optional(),
+  lat: z.number().min(-90).max(90).optional(),
+  lng: z.number().min(-180).max(180).optional(),
+  address: z.string().min(2).max(250).optional(),
+  region: z.string().min(2).max(120).optional(),
+  district: z.string().max(120).optional(),
+  state: z.string().max(120).optional(),
+  country: z.string().max(120).optional(),
+  peopleAffected: z.number().int().min(0).optional(),
+  familiesAffected: z.number().int().min(0).optional(),
+  vulnerablePopulation: z.number().int().min(0).optional(),
+  estimatedImpactAreaKm2: z.number().min(0).optional(),
+  infrastructureAffected: z.array(z.string()).optional(),
+  immediateNeeds: z.array(z.string()).optional(),
+  assignedTeam: z.string().max(120).optional(),
+  note: z.string().max(500).optional(),
+});
+
 api.get('/incidents', (req, res) => {
   const mode = parseMode(req.query.mode);
+  const type = req.query.type ? String(req.query.type) : null;
   const severity = req.query.severity ? String(req.query.severity) : null;
   const status = req.query.status ? String(req.query.status) : null;
+  const verificationStatus = req.query.verificationStatus ? String(req.query.verificationStatus) : null;
+  const riskBand = req.query.riskBand ? String(req.query.riskBand) : null;
+  const fromDate = req.query.fromDate ? String(req.query.fromDate) : null;
+  const toDate = req.query.toDate ? String(req.query.toDate) : null;
   const search = req.query.q ? String(req.query.q).toLowerCase() : null;
 
   let list = store.state.incidents.filter((i) => i.mode === mode);
+  if (type && type !== 'all') list = list.filter((i) => i.type === type);
   if (severity && severity !== 'all') list = list.filter((i) => i.severity === severity);
   if (status && status !== 'all') list = list.filter((i) => i.status === status);
+  if (verificationStatus && verificationStatus !== 'all') {
+    list = list.filter((i) => i.verificationStatus === verificationStatus);
+  }
+  if (riskBand && riskBand !== 'all') {
+    list = list.filter((i) => {
+      const latest = store.state.riskAssessments.find((r) => r.incidentId === i.id);
+      const band = i.riskBand || (latest && latest.band !== 'Insufficient Data' ? latest.band : null);
+      return band?.toLowerCase() === riskBand.toLowerCase();
+    });
+  }
+  if (fromDate) {
+    const fromMs = new Date(fromDate).getTime();
+    if (!Number.isNaN(fromMs)) {
+      list = list.filter((i) => new Date(i.reportedAt).getTime() >= fromMs);
+    }
+  }
+  if (toDate) {
+    const toMs = new Date(toDate).getTime();
+    if (!Number.isNaN(toMs)) {
+      list = list.filter((i) => new Date(i.reportedAt).getTime() <= toMs);
+    }
+  }
   if (search) {
     list = list.filter(
       (i) =>
         i.title.toLowerCase().includes(search) ||
         i.region.toLowerCase().includes(search) ||
-        i.address.toLowerCase().includes(search)
+        i.address.toLowerCase().includes(search) ||
+        i.type.toLowerCase().includes(search)
     );
   }
   res.json({ incidents: list });
+});
+
+api.get('/incidents/:id', (req, res) => {
+  const id = getParam(req.params.id);
+  const inc = store.state.incidents.find((i) => i.id === id);
+  if (!inc) return res.status(404).json({ error: 'Incident not found' });
+
+  const riskHistory = store.state.riskAssessments.filter((r) => r.incidentId === inc.id);
+  const latestRisk = riskHistory[0] || null;
+  const reports = store.state.incidentReports.filter((r) => r.incidentId === inc.id);
+  const alerts = store.state.alerts.filter((a) => a.incidentId === inc.id);
+  const aiBriefings = store.state.aiRiskAnalyses.filter((b) => b.incident_id === inc.id);
+  const duplicateMatches = detectDetailedDuplicates(
+    {
+      id: inc.id,
+      type: inc.type,
+      lat: inc.lat,
+      lng: inc.lng,
+      title: inc.title,
+      reportedAt: inc.reportedAt,
+      mode: inc.mode,
+    },
+    store.state.incidents
+  );
+  const latestWeather =
+    (latestRisk?.weatherObservationId
+      ? store.state.weatherObservations.find((w) => w.id === latestRisk.weatherObservationId)
+      : null) ||
+    store.state.weatherObservations.find((w) => haversineKm(w.lat, w.lng, inc.lat, inc.lng) < 10) ||
+    null;
+
+  res.json({
+    incident: inc,
+    latestRisk,
+    riskHistory,
+    latestWeather,
+    reports,
+    alerts,
+    aiBriefings,
+    duplicateMatches,
+  });
 });
 
 api.post('/incidents', requirePermission('incident:create'), (req: AuthedRequest, res) => {
@@ -277,44 +418,65 @@ api.post('/incidents', requirePermission('incident:create'), (req: AuthedRequest
     return res.status(400).json({ error: 'Invalid incident payload', details: parsed.error.flatten() });
   }
   const data = parsed.data;
-  if (!validateCoordinates(data.lat, data.lng)) {
-    return res.status(400).json({ error: 'Coordinates out of valid bounds.' });
+  const coordAnalysis = analyzeCoordinates(data.lat, data.lng, data.region);
+  if (!coordAnalysis.valid) {
+    return res.status(400).json({ error: coordAnalysis.warnings[0] || 'Coordinates out of valid bounds.' });
   }
+  if (data.vulnerablePopulation > data.peopleAffected && data.peopleAffected > 0) {
+    return res.status(400).json({
+      error: 'Vulnerable population cannot exceed total people affected.',
+    });
+  }
+
+  const resolvedSeverity = data.severity || (data.severityLevel ? levelToSeverity(data.severityLevel) : 'medium');
+  const resolvedLevel = (data.severityLevel || severityToLevel(resolvedSeverity)) as 1 | 2 | 3 | 4 | 5;
 
   const actor = req.actor!;
   const now = new Date().toISOString();
-  const possibleDuplicateOf = detectPossibleDuplicates(
-    { type: data.type, lat: data.lat, lng: data.lng, title: data.title, mode: data.mode },
+  const duplicateMatches = detectDetailedDuplicates(
+    { type: data.type, lat: data.lat, lng: data.lng, title: data.title, reportedAt: now, mode: data.mode },
     store.state.incidents
   );
+  const possibleDuplicateOf = duplicateMatches.map((m) => m.duplicateIncidentId);
 
   const incident: Incident = {
     id: uuidv4(),
     title: data.title,
     description: data.description,
     type: data.type,
-    severity: data.severity,
+    severity: resolvedSeverity,
+    severityLevel: resolvedLevel,
     status: 'reported',
     lat: data.lat,
     lng: data.lng,
     address: data.address,
     region: data.region,
+    district: data.district,
+    state: data.state,
+    country: data.country,
     reportedAt: now,
+    incidentStartTime: data.incidentStartTime || now,
     source: data.source,
+    sourceType: data.sourceType,
     reporter: actor.name,
     peopleAffected: data.peopleAffected,
+    familiesAffected: data.familiesAffected,
     vulnerablePopulation: data.vulnerablePopulation,
     estimatedImpactAreaKm2: data.estimatedImpactAreaKm2,
+    infrastructureAffected: data.infrastructureAffected,
     immediateNeeds: data.immediateNeeds,
-    evidenceUrls: [],
+    evidenceUrls: data.evidenceUrls,
     verificationStatus: 'unverified',
     riskScore: null,
+    riskBand: null,
     priorityScore: null,
     assignedOrgId: actor.orgId,
     assignedTeam: data.assignedTeam,
     mode: data.mode,
     ownerId: actor.uid,
     possibleDuplicateOf: possibleDuplicateOf.length > 0 ? possibleDuplicateOf : undefined,
+    duplicateMatches: duplicateMatches.length > 0 ? duplicateMatches : undefined,
+    coordinateWarnings: coordAnalysis.warnings.length > 0 ? coordAnalysis.warnings : undefined,
     notes: [],
     history: [
       {
@@ -340,7 +502,7 @@ api.post('/incidents', requirePermission('incident:create'), (req: AuthedRequest
     action: 'incident.created',
     entityType: 'incident',
     entityId: incident.id,
-    summary: `Reported ${incident.severity} ${incident.type} incident: ${incident.title}`,
+    summary: `Reported ${incident.severity} (L${resolvedLevel}) ${incident.type} incident: ${incident.title}`,
     mode: incident.mode,
   });
 
@@ -366,10 +528,175 @@ api.post('/incidents', requirePermission('incident:create'), (req: AuthedRequest
     entity_id: incident.id,
     source: 'incidents-api',
     mode: incident.mode,
-    payload: { incident },
+    payload: { incident, duplicateMatches },
   });
 
-  res.status(201).json({ incident, possibleDuplicates: possibleDuplicateOf });
+  // Trigger automatic event-driven risk reassessment in background
+  const reassessmentJob = scheduleAutomaticReassessment({
+    incidentId: incident.id,
+    reason: 'incident_created',
+    assessmentSource: 'incident_creation',
+    actorName: actor.name,
+    actorRole: actor.role,
+    orgId: actor.orgId,
+  });
+
+  res.status(201).json({
+    incident,
+    possibleDuplicates: possibleDuplicateOf,
+    duplicateMatches,
+    coordinateWarnings: coordAnalysis.warnings,
+    reassessmentJob,
+  });
+});
+
+api.patch('/incidents/:id', requirePermission('incident:manage'), (req: AuthedRequest, res) => {
+  const id = getParam(req.params.id);
+  const inc = store.state.incidents.find((i) => i.id === id);
+  if (!inc) return res.status(404).json({ error: 'Incident not found' });
+
+  const parsed = IncidentPatchSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Invalid incident update payload', details: parsed.error.flatten() });
+  }
+
+  const data = parsed.data;
+  const nextLat = data.lat ?? inc.lat;
+  const nextLng = data.lng ?? inc.lng;
+  const coordAnalysis = analyzeCoordinates(nextLat, nextLng, data.region ?? inc.region);
+  if (!coordAnalysis.valid) {
+    return res.status(400).json({ error: coordAnalysis.warnings[0] || 'Invalid coordinates' });
+  }
+
+  const nextPeople = data.peopleAffected ?? inc.peopleAffected;
+  const nextVuln = data.vulnerablePopulation ?? inc.vulnerablePopulation;
+  if (nextVuln > nextPeople && nextPeople > 0) {
+    return res.status(400).json({ error: 'Vulnerable population cannot exceed total people affected.' });
+  }
+
+  const actor = req.actor!;
+  const prevSeverity = inc.severity;
+  const changedFields: string[] = [];
+
+  if (data.title !== undefined && data.title !== inc.title) {
+    inc.title = data.title;
+    changedFields.push('title');
+  }
+  if (data.description !== undefined && data.description !== inc.description) {
+    inc.description = data.description;
+    changedFields.push('description');
+  }
+  if (data.type !== undefined && data.type !== inc.type) {
+    inc.type = data.type;
+    changedFields.push('type');
+  }
+  if (data.severity !== undefined || data.severityLevel !== undefined) {
+    const nextSev = data.severity || (data.severityLevel ? levelToSeverity(data.severityLevel) : inc.severity);
+    const nextLvl = (data.severityLevel || severityToLevel(nextSev)) as 1 | 2 | 3 | 4 | 5;
+    if (nextSev !== inc.severity || nextLvl !== inc.severityLevel) {
+      inc.severity = nextSev;
+      inc.severityLevel = nextLvl;
+      changedFields.push(`severity(${prevSeverity}->${nextSev})`);
+    }
+  }
+  if (data.lat !== undefined || data.lng !== undefined) {
+    inc.lat = nextLat;
+    inc.lng = nextLng;
+    inc.coordinateWarnings = coordAnalysis.warnings.length > 0 ? coordAnalysis.warnings : undefined;
+    changedFields.push('location');
+  }
+  if (data.address !== undefined) {
+    inc.address = data.address;
+    changedFields.push('address');
+  }
+  if (data.region !== undefined) {
+    inc.region = data.region;
+    changedFields.push('region');
+  }
+  if (data.district !== undefined) inc.district = data.district;
+  if (data.state !== undefined) inc.state = data.state;
+  if (data.country !== undefined) inc.country = data.country;
+  if (data.peopleAffected !== undefined && data.peopleAffected !== inc.peopleAffected) {
+    inc.peopleAffected = data.peopleAffected;
+    changedFields.push(`peopleAffected(${data.peopleAffected})`);
+  }
+  if (data.familiesAffected !== undefined) inc.familiesAffected = data.familiesAffected;
+  if (data.vulnerablePopulation !== undefined && data.vulnerablePopulation !== inc.vulnerablePopulation) {
+    inc.vulnerablePopulation = data.vulnerablePopulation;
+    changedFields.push(`vulnerablePopulation(${data.vulnerablePopulation})`);
+  }
+  if (data.estimatedImpactAreaKm2 !== undefined) {
+    inc.estimatedImpactAreaKm2 = data.estimatedImpactAreaKm2;
+    changedFields.push('impactArea');
+  }
+  if (data.infrastructureAffected !== undefined) {
+    inc.infrastructureAffected = data.infrastructureAffected;
+    changedFields.push('infrastructure');
+  }
+  if (data.immediateNeeds !== undefined) inc.immediateNeeds = data.immediateNeeds;
+  if (data.assignedTeam !== undefined) inc.assignedTeam = data.assignedTeam;
+
+  const now = new Date().toISOString();
+  inc.updatedAt = now;
+  inc.history.push({
+    id: uuidv4(),
+    timestamp: now,
+    actor: actor.name,
+    role: actor.role,
+    action: `Incident updated (${changedFields.join(', ') || 'metadata'})`,
+    note: data.note,
+  });
+
+  // Alert on severity increase
+  const sevOrder = { low: 1, medium: 2, high: 3, critical: 4 };
+  if (sevOrder[inc.severity] > sevOrder[prevSeverity]) {
+    store.triggerAlert({
+      dedupKey: `${inc.mode}:sev_increase:${inc.id}:${inc.severity}`,
+      incidentId: inc.id,
+      incidentTitle: inc.title,
+      alertType: 'incident_severity_increased',
+      severity: inc.severity === 'critical' ? 'critical' : 'high',
+      title: `Incident Severity Increased (${prevSeverity.toUpperCase()} → ${inc.severity.toUpperCase()}): ${inc.title}`,
+      message: data.note || `Operator updated incident severity from ${prevSeverity} to ${inc.severity}.`,
+      triggerFactor: 'incident_severity_upgraded',
+      previousValue: prevSeverity,
+      currentValue: inc.severity,
+      source: 'incident-lifecycle-engine',
+      mode: inc.mode,
+    });
+  }
+
+  store.save();
+  store.addAudit({
+    actor: actor.name,
+    role: actor.role,
+    orgId: actor.orgId,
+    action: 'incident.updated',
+    entityType: 'incident',
+    entityId: inc.id,
+    summary: `Updated ${inc.title}: ${changedFields.join(', ') || 'metadata'}`,
+    mode: inc.mode,
+  });
+
+  eventBus.publish({
+    event_type: 'incident.updated',
+    organization_id: actor.orgId,
+    entity_id: inc.id,
+    source: 'incidents-api',
+    mode: inc.mode,
+    payload: { incident: inc, changedFields },
+  });
+
+  const reassessmentJob = scheduleAutomaticReassessment({
+    incidentId: inc.id,
+    reason: `incident_patched:${changedFields.join(',') || 'update'}`,
+    assessmentSource: 'auto_reassessment',
+    actorName: actor.name,
+    actorRole: actor.role,
+    orgId: actor.orgId,
+  });
+
+  res.json({ incident: inc, changedFields, reassessmentJob });
 });
 
 api.post('/incidents/:id/verify', requirePermission('incident:verify'), (req: AuthedRequest, res) => {
@@ -394,6 +721,17 @@ api.post('/incidents/:id/verify', requirePermission('incident:verify'), (req: Au
     previousStatus: prev,
     newStatus: inc.status,
   });
+
+  // Resolve any open manual-verification-required alert for this incident
+  for (const al of store.state.alerts) {
+    if (al.incidentId === inc.id && al.alertType === 'manual_verification_required' && al.status !== 'RESOLVED') {
+      al.status = 'RESOLVED';
+      al.resolvedBy = actor.name;
+      al.resolvedAt = inc.updatedAt;
+      al.resolutionNote = 'Incident verified by commander';
+      al.updatedAt = inc.updatedAt;
+    }
+  }
   store.save();
 
   store.addAudit({
@@ -416,7 +754,92 @@ api.post('/incidents/:id/verify', requirePermission('incident:verify'), (req: Au
     payload: { incident: inc },
   });
 
+  const reassessmentJob = scheduleAutomaticReassessment({
+    incidentId: inc.id,
+    reason: 'incident_verified',
+    assessmentSource: 'auto_reassessment',
+    actorName: actor.name,
+    actorRole: actor.role,
+    orgId: actor.orgId,
+  });
+
+  res.json({ incident: inc, reassessmentJob });
+});
+
+api.post('/incidents/:id/reject', requirePermission('incident:reject'), (req: AuthedRequest, res) => {
+  const id = getParam(req.params.id);
+  const inc = store.state.incidents.find((i) => i.id === id);
+  if (!inc) return res.status(404).json({ error: 'Incident not found' });
+
+  const reason = String(req.body?.reason || '').trim();
+  if (reason.length < 3) {
+    return res.status(400).json({ error: 'Rejection reason (>= 3 characters) is required.' });
+  }
+
+  const actor = req.actor!;
+  const prev = inc.status;
+  inc.verificationStatus = 'rejected';
+  inc.rejectedReason = reason;
+  inc.status = 'archived';
+  inc.updatedAt = new Date().toISOString();
+  inc.history.push({
+    id: uuidv4(),
+    timestamp: inc.updatedAt,
+    actor: actor.name,
+    role: actor.role,
+    action: 'Incident rejected & archived',
+    note: reason,
+    previousStatus: prev,
+    newStatus: 'archived',
+  });
+  store.save();
+
+  store.addAudit({
+    actor: actor.name,
+    role: actor.role,
+    orgId: actor.orgId,
+    action: 'incident.rejected',
+    entityType: 'incident',
+    entityId: inc.id,
+    summary: `Rejected incident ${inc.title}: ${reason}`,
+    mode: inc.mode,
+  });
+
+  eventBus.publish({
+    event_type: 'incident.updated',
+    organization_id: actor.orgId,
+    entity_id: inc.id,
+    source: 'incidents-api',
+    mode: inc.mode,
+    payload: { incident: inc },
+  });
+
   res.json({ incident: inc });
+});
+
+api.post('/incidents/:id/assess', requirePermission('risk:assess'), async (req: AuthedRequest, res) => {
+  const id = getParam(req.params.id);
+  const inc = store.state.incidents.find((i) => i.id === id);
+  if (!inc) return res.status(404).json({ error: 'Incident not found' });
+
+  const actor = req.actor!;
+  const result = await reassessIncidentNow({
+    incidentId: inc.id,
+    reason: String(req.body?.reason || 'manual_incident_assessment'),
+    assessmentSource: 'manual',
+    actorName: actor.name,
+    actorRole: actor.role,
+    orgId: actor.orgId,
+    forceWeatherRefresh: Boolean(req.body?.forceWeatherRefresh),
+    simulateWeatherOutage: Boolean(req.body?.simulateWeatherOutage),
+  });
+
+  res.json({
+    incident: inc,
+    assessment: result.assessment,
+    weather: result.weather,
+    alertsTriggered: result.alertsTriggered,
+  });
 });
 
 api.post('/incidents/:id/escalate', requirePermission('incident:escalate'), (req: AuthedRequest, res) => {
@@ -426,8 +849,10 @@ api.post('/incidents/:id/escalate', requirePermission('incident:escalate'), (req
 
   const actor = req.actor!;
   const prev = inc.status;
+  const prevSeverity = inc.severity;
   inc.status = 'escalated';
   inc.severity = 'critical';
+  inc.severityLevel = 5;
   inc.updatedAt = new Date().toISOString();
   inc.history.push({
     id: uuidv4(),
@@ -441,17 +866,18 @@ api.post('/incidents/:id/escalate', requirePermission('incident:escalate'), (req
   });
   store.save();
 
-  store.addNotification({
-    dedupKey: `${inc.mode}:inc:esc:${inc.id}`,
-    userId: 'all',
-    orgId: actor.orgId,
-    eventType: 'incident.severity_changed',
+  store.triggerAlert({
+    dedupKey: `${inc.mode}:inc_escalated:${inc.id}`,
+    incidentId: inc.id,
+    incidentTitle: inc.title,
+    alertType: 'incident_severity_increased',
     severity: 'critical',
     title: `Escalated to CRITICAL: ${inc.title}`,
-    message: req.body?.reason || 'Commander escalated incident status.',
-    entityType: 'incident',
-    entityId: inc.id,
-    channel: 'in_app',
+    message: req.body?.reason || 'Commander escalated incident status to CRITICAL.',
+    triggerFactor: 'commander_escalation',
+    previousValue: prevSeverity,
+    currentValue: 'critical',
+    source: 'incident-lifecycle-engine',
     mode: inc.mode,
   });
 
@@ -475,6 +901,153 @@ api.post('/incidents/:id/escalate', requirePermission('incident:escalate'), (req
     payload: { incident: inc },
   });
 
+  const reassessmentJob = scheduleAutomaticReassessment({
+    incidentId: inc.id,
+    reason: 'incident_escalated',
+    assessmentSource: 'auto_reassessment',
+    actorName: actor.name,
+    actorRole: actor.role,
+    orgId: actor.orgId,
+  });
+
+  res.json({ incident: inc, reassessmentJob });
+});
+
+api.post('/incidents/:id/resolve', requirePermission('incident:close'), (req: AuthedRequest, res) => {
+  const id = getParam(req.params.id);
+  const inc = store.state.incidents.find((i) => i.id === id);
+  if (!inc) return res.status(404).json({ error: 'Incident not found' });
+  if (!isValidIncidentTransition(inc.status, 'resolved')) {
+    return res.status(400).json({ error: `Cannot transition incident from '${inc.status}' to 'resolved'.` });
+  }
+
+  const actor = req.actor!;
+  const prev = inc.status;
+  inc.status = 'resolved';
+  inc.updatedAt = new Date().toISOString();
+  inc.history.push({
+    id: uuidv4(),
+    timestamp: inc.updatedAt,
+    actor: actor.name,
+    role: actor.role,
+    action: 'Incident resolved',
+    note: req.body?.note || 'Marked resolved by commander',
+    previousStatus: prev,
+    newStatus: 'resolved',
+  });
+  store.save();
+
+  store.addAudit({
+    actor: actor.name,
+    role: actor.role,
+    orgId: actor.orgId,
+    action: 'incident.resolved',
+    entityType: 'incident',
+    entityId: inc.id,
+    summary: `Resolved incident ${inc.title}`,
+    mode: inc.mode,
+  });
+
+  eventBus.publish({
+    event_type: 'incident.updated',
+    organization_id: actor.orgId,
+    entity_id: inc.id,
+    source: 'incidents-api',
+    mode: inc.mode,
+    payload: { incident: inc },
+  });
+
+  res.json({ incident: inc });
+});
+
+api.post('/incidents/:id/reopen', requirePermission('incident:manage'), (req: AuthedRequest, res) => {
+  const id = getParam(req.params.id);
+  const inc = store.state.incidents.find((i) => i.id === id);
+  if (!inc) return res.status(404).json({ error: 'Incident not found' });
+  if (!isValidIncidentTransition(inc.status, 'active')) {
+    return res.status(400).json({ error: `Cannot reopen incident from '${inc.status}' state.` });
+  }
+
+  const actor = req.actor!;
+  const prev = inc.status;
+  inc.status = 'active';
+  inc.updatedAt = new Date().toISOString();
+  inc.history.push({
+    id: uuidv4(),
+    timestamp: inc.updatedAt,
+    actor: actor.name,
+    role: actor.role,
+    action: 'Incident reopened',
+    note: req.body?.reason || 'Reopened for continued emergency response',
+    previousStatus: prev,
+    newStatus: 'active',
+  });
+  store.save();
+
+  store.addAudit({
+    actor: actor.name,
+    role: actor.role,
+    orgId: actor.orgId,
+    action: 'incident.reopened',
+    entityType: 'incident',
+    entityId: inc.id,
+    summary: `Reopened incident ${inc.title}`,
+    mode: inc.mode,
+  });
+
+  eventBus.publish({
+    event_type: 'incident.updated',
+    organization_id: actor.orgId,
+    entity_id: inc.id,
+    source: 'incidents-api',
+    mode: inc.mode,
+    payload: { incident: inc },
+  });
+
+  const reassessmentJob = scheduleAutomaticReassessment({
+    incidentId: inc.id,
+    reason: 'incident_reopened',
+    assessmentSource: 'auto_reassessment',
+    actorName: actor.name,
+    actorRole: actor.role,
+    orgId: actor.orgId,
+  });
+
+  res.json({ incident: inc, reassessmentJob });
+});
+
+api.post('/incidents/:id/archive', requirePermission('incident:archive'), (req: AuthedRequest, res) => {
+  const id = getParam(req.params.id);
+  const inc = store.state.incidents.find((i) => i.id === id);
+  if (!inc) return res.status(404).json({ error: 'Incident not found' });
+
+  const actor = req.actor!;
+  const prev = inc.status;
+  inc.status = 'archived';
+  inc.updatedAt = new Date().toISOString();
+  inc.history.push({
+    id: uuidv4(),
+    timestamp: inc.updatedAt,
+    actor: actor.name,
+    role: actor.role,
+    action: 'Incident archived',
+    note: req.body?.note,
+    previousStatus: prev,
+    newStatus: 'archived',
+  });
+  store.save();
+
+  store.addAudit({
+    actor: actor.name,
+    role: actor.role,
+    orgId: actor.orgId,
+    action: 'incident.archived',
+    entityType: 'incident',
+    entityId: inc.id,
+    summary: `Archived incident ${inc.title}`,
+    mode: inc.mode,
+  });
+
   res.json({ incident: inc });
 });
 
@@ -496,6 +1069,11 @@ api.post('/incidents/:id/status', requirePermission('incident:manage'), (req: Au
   ];
   if (!validStatuses.includes(nextStatus)) {
     return res.status(400).json({ error: 'Invalid incident status' });
+  }
+  if (!isValidIncidentTransition(inc.status, nextStatus)) {
+    return res.status(400).json({
+      error: `Invalid status transition: '${inc.status}' -> '${nextStatus}' is not permitted.`,
+    });
   }
 
   const actor = req.actor!;
@@ -526,6 +1104,147 @@ api.post('/incidents/:id/status', requirePermission('incident:manage'), (req: Au
   res.json({ incident: inc });
 });
 
+api.get('/incidents/:id/history', (req, res) => {
+  const id = getParam(req.params.id);
+  const inc = store.state.incidents.find((i) => i.id === id);
+  if (!inc) return res.status(404).json({ error: 'Incident not found' });
+  const audits = store.state.auditLogs.filter((l) => l.entityId === inc.id);
+  res.json({ incidentId: inc.id, history: inc.history, auditLogs: audits });
+});
+
+api.get('/incidents/:id/duplicates', (req, res) => {
+  const id = getParam(req.params.id);
+  const inc = store.state.incidents.find((i) => i.id === id);
+  if (!inc) return res.status(404).json({ error: 'Incident not found' });
+  const matches = detectDetailedDuplicates(
+    {
+      id: inc.id,
+      type: inc.type,
+      lat: inc.lat,
+      lng: inc.lng,
+      title: inc.title,
+      reportedAt: inc.reportedAt,
+      mode: inc.mode,
+    },
+    store.state.incidents
+  );
+  res.json({ incidentId: inc.id, duplicates: matches });
+});
+
+api.post('/incidents/:id/reports', requirePermission('incident:create'), (req: AuthedRequest, res) => {
+  const id = getParam(req.params.id);
+  const inc = store.state.incidents.find((i) => i.id === id);
+  if (!inc) return res.status(404).json({ error: 'Incident not found' });
+
+  const schema = z.object({
+    summary: z.string().min(4).max(2000),
+    sourceType: z.enum(['citizen', 'field_responder', 'agency', 'sensor', 'command_desk']).default('field_responder'),
+    peopleAffectedUpdate: z.number().int().min(0).optional(),
+    vulnerablePopulationUpdate: z.number().int().min(0).optional(),
+    severitySuggestion: z.enum(['low', 'medium', 'high', 'critical']).optional(),
+    evidenceUrls: z.array(z.string()).default([]),
+    lat: z.number().min(-90).max(90).optional(),
+    lng: z.number().min(-180).max(180).optional(),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Invalid field report payload', details: parsed.error.flatten() });
+  }
+
+  const actor = req.actor!;
+  const now = new Date().toISOString();
+  const report: IncidentReportRecord = {
+    id: uuidv4(),
+    incidentId: inc.id,
+    reporterName: actor.name,
+    reporterRole: actor.role,
+    sourceType: parsed.data.sourceType,
+    summary: parsed.data.summary,
+    peopleAffectedUpdate: parsed.data.peopleAffectedUpdate,
+    vulnerablePopulationUpdate: parsed.data.vulnerablePopulationUpdate,
+    severitySuggestion: parsed.data.severitySuggestion,
+    evidenceUrls: parsed.data.evidenceUrls,
+    lat: parsed.data.lat,
+    lng: parsed.data.lng,
+    mode: inc.mode,
+    createdAt: now,
+  };
+
+  store.state.incidentReports.unshift(report);
+  if (parsed.data.peopleAffectedUpdate !== undefined && parsed.data.peopleAffectedUpdate > inc.peopleAffected) {
+    inc.peopleAffected = parsed.data.peopleAffectedUpdate;
+  }
+  if (
+    parsed.data.vulnerablePopulationUpdate !== undefined &&
+    parsed.data.vulnerablePopulationUpdate > inc.vulnerablePopulation &&
+    parsed.data.vulnerablePopulationUpdate <= inc.peopleAffected
+  ) {
+    inc.vulnerablePopulation = parsed.data.vulnerablePopulationUpdate;
+  }
+  if (parsed.data.evidenceUrls.length > 0) {
+    inc.evidenceUrls = Array.from(new Set([...inc.evidenceUrls, ...parsed.data.evidenceUrls]));
+  }
+  inc.updatedAt = now;
+  inc.history.push({
+    id: uuidv4(),
+    timestamp: now,
+    actor: actor.name,
+    role: actor.role,
+    action: 'Field report attached',
+    note: parsed.data.summary.slice(0, 160),
+  });
+  store.save();
+
+  store.addAudit({
+    actor: actor.name,
+    role: actor.role,
+    orgId: actor.orgId,
+    action: 'incident.report_attached',
+    entityType: 'incident',
+    entityId: inc.id,
+    summary: `Attached ${report.sourceType} report to ${inc.title}`,
+    mode: inc.mode,
+  });
+
+  const reassessmentJob = scheduleAutomaticReassessment({
+    incidentId: inc.id,
+    reason: 'field_report_attached',
+    assessmentSource: 'report_update',
+    actorName: actor.name,
+    actorRole: actor.role,
+    orgId: actor.orgId,
+  });
+
+  res.status(201).json({ report, incident: inc, reassessmentJob });
+});
+
+api.post('/incidents/:id/evidence', requirePermission('incident:manage'), (req: AuthedRequest, res) => {
+  const id = getParam(req.params.id);
+  const inc = store.state.incidents.find((i) => i.id === id);
+  if (!inc) return res.status(404).json({ error: 'Incident not found' });
+
+  const url = String(req.body?.url || '').trim();
+  if (!url) return res.status(400).json({ error: 'Evidence URL or local asset path is required' });
+
+  const actor = req.actor!;
+  const now = new Date().toISOString();
+  if (!inc.evidenceUrls.includes(url)) {
+    inc.evidenceUrls.push(url);
+  }
+  inc.updatedAt = now;
+  inc.history.push({
+    id: uuidv4(),
+    timestamp: now,
+    actor: actor.name,
+    role: actor.role,
+    action: 'Evidence attached',
+    note: req.body?.caption ? `${req.body.caption} (${url})` : url,
+  });
+  store.save();
+
+  res.status(201).json({ incident: inc, evidenceUrl: url });
+});
+
 api.post('/incidents/:id/notes', requirePermission('incident:manage'), (req: AuthedRequest, res) => {
   const id = getParam(req.params.id);
   const inc = store.state.incidents.find((i) => i.id === id);
@@ -552,10 +1271,34 @@ api.post('/incidents/:id/notes', requirePermission('incident:manage'), (req: Aut
 });
 
 // ============================================================================
-// 3. LIVE WEATHER, RISK INTELLIGENCE & PREDICTIVE ENGINE
+// 3. LIVE WEATHER, RISK INTELLIGENCE, AI EXPLANATION & AUTOMATED ALERTS
 // ============================================================================
 
 api.get('/weather', async (req, res) => {
+  const lat = Number(req.query.lat ?? 13.0827);
+  const lng = Number(req.query.lng ?? 80.2707);
+  const locationName = String(req.query.locationName || 'Command Sector');
+  const forceRefresh = req.query.forceRefresh === 'true';
+  if (!validateCoordinates(lat, lng)) {
+    return res.status(400).json({ error: 'Invalid latitude or longitude.' });
+  }
+  const observation = await fetchLiveWeather(lat, lng, locationName, { forceRefresh });
+  res.json({ observation });
+});
+
+api.get('/weather/current', async (req, res) => {
+  const lat = Number(req.query.lat ?? 13.0827);
+  const lng = Number(req.query.lng ?? 80.2707);
+  const locationName = String(req.query.locationName || 'Command Sector');
+  const forceRefresh = req.query.forceRefresh === 'true';
+  if (!validateCoordinates(lat, lng)) {
+    return res.status(400).json({ error: 'Invalid latitude or longitude.' });
+  }
+  const observation = await fetchLiveWeather(lat, lng, locationName, { forceRefresh });
+  res.json({ observation, providerStatus: getWeatherProviderStatus() });
+});
+
+api.get('/weather/forecast', async (req, res) => {
   const lat = Number(req.query.lat ?? 13.0827);
   const lng = Number(req.query.lng ?? 80.2707);
   const locationName = String(req.query.locationName || 'Command Sector');
@@ -563,14 +1306,125 @@ api.get('/weather', async (req, res) => {
     return res.status(400).json({ error: 'Invalid latitude or longitude.' });
   }
   const observation = await fetchLiveWeather(lat, lng, locationName);
-  res.json({ observation });
+  res.json({
+    locationName: observation.locationName,
+    lat: observation.lat,
+    lng: observation.lng,
+    provider: observation.provider,
+    freshnessCode: observation.freshnessCode,
+    hourly: observation.forecastSummary,
+    daily: observation.dailyForecast || [],
+    weatherRisk: observation.weatherRisk,
+    fetchTimestamp: observation.fetchTimestamp,
+  });
+});
+
+api.get('/weather/providers/status', (_req, res) => {
+  res.json({ providers: [getWeatherProviderStatus()], timestamp: new Date().toISOString() });
+});
+
+api.get('/incidents/:id/weather', async (req, res) => {
+  const id = getParam(req.params.id);
+  const inc = store.state.incidents.find((i) => i.id === id);
+  if (!inc) return res.status(404).json({ error: 'Incident not found' });
+
+  const observation = await fetchLiveWeather(inc.lat, inc.lng, inc.address);
+  const incidentWeatherRisk = calculateIncidentWeatherRisk(inc.type, observation);
+  res.json({ incidentId: inc.id, observation, incidentWeatherRisk });
+});
+
+api.post('/weather/refresh/:id', requirePermission('risk:assess'), async (req: AuthedRequest, res) => {
+  const id = getParam(req.params.id);
+  const inc = store.state.incidents.find((i) => i.id === id);
+  if (!inc) return res.status(404).json({ error: 'Incident not found' });
+
+  const actor = req.actor!;
+  const result = await reassessIncidentNow({
+    incidentId: inc.id,
+    reason: 'weather_force_refreshed',
+    assessmentSource: 'weather_update',
+    actorName: actor.name,
+    actorRole: actor.role,
+    orgId: actor.orgId,
+    forceWeatherRefresh: true,
+    simulateWeatherOutage: Boolean(req.body?.simulateOutage),
+  });
+
+  eventBus.publish({
+    event_type: 'weather.updated',
+    organization_id: actor.orgId,
+    entity_id: inc.id,
+    source: 'weather-engine',
+    mode: inc.mode,
+    payload: { incidentId: inc.id, observation: result.weather },
+  });
+
+  res.json({
+    incidentId: inc.id,
+    observation: result.weather,
+    incidentWeatherRisk: calculateIncidentWeatherRisk(inc.type, result.weather),
+    assessment: result.assessment,
+    alertsTriggered: result.alertsTriggered,
+  });
 });
 
 api.get('/risks', (req, res) => {
   const mode = parseMode(req.query.mode);
   const assessments = store.state.riskAssessments.filter((r) => r.mode === mode);
   const predictions = computeOperationalPredictions(mode);
-  res.json({ assessments, predictions });
+  const aiBriefings = store.state.aiRiskAnalyses.filter((b) => b.mode === mode);
+  res.json({ assessments, predictions, aiBriefings });
+});
+
+api.get('/risks/overview', (req, res) => {
+  const mode = parseMode(req.query.mode);
+  const incidents = store.state.incidents.filter((i) => i.mode === mode && i.status !== 'archived');
+  const assessments = store.state.riskAssessments.filter((r) => r.mode === mode);
+  const latestByIncident = new Map<string, typeof assessments[number]>();
+  for (const a of assessments) {
+    if (!latestByIncident.has(a.incidentId)) {
+      latestByIncident.set(a.incidentId, a);
+    }
+  }
+  const latestList = Array.from(latestByIncident.values());
+  const scored = latestList.filter((a) => a.overallScore !== null);
+  const avgScore =
+    scored.length > 0
+      ? Math.round(scored.reduce((sum, a) => sum + (a.overallScore ?? 0), 0) / scored.length)
+      : null;
+
+  const bandCounts = {
+    Critical: latestList.filter((a) => a.band === 'Critical').length,
+    High: latestList.filter((a) => a.band === 'High').length,
+    Elevated: latestList.filter((a) => a.band === 'Elevated').length,
+    Guarded: latestList.filter((a) => a.band === 'Guarded').length,
+    Low: latestList.filter((a) => a.band === 'Low').length,
+    'Insufficient Data': latestList.filter((a) => a.band === 'Insufficient Data').length,
+  };
+
+  const recentChanges = assessments
+    .filter((a) => a.riskChange && a.riskChange.previousAssessmentId !== null)
+    .slice(0, 12)
+    .map((a) => ({
+      assessmentId: a.id,
+      incidentId: a.incidentId,
+      incidentTitle: a.incidentTitle,
+      createdAt: a.createdAt,
+      ...a.riskChange,
+    }));
+
+  res.json({
+    mode,
+    totalActiveIncidents: incidents.length,
+    assessedIncidents: latestList.length,
+    averageRiskScore: avgScore,
+    bandCounts,
+    incompleteAssessments: latestList.filter((a) => a.incompleteDataWarning).length,
+    insufficientDataCount: latestList.filter((a) => a.assessmentStatus === 'INSUFFICIENT_DATA').length,
+    activeAlertsCount: store.state.alerts.filter((al) => al.mode === mode && al.status !== 'RESOLVED').length,
+    recentChanges,
+    reassessmentStats: getReassessmentStats(),
+  });
 });
 
 api.post('/risks/assess', requirePermission('risk:assess'), async (req: AuthedRequest, res) => {
@@ -578,53 +1432,190 @@ api.post('/risks/assess', requirePermission('risk:assess'), async (req: AuthedRe
   const incident = store.state.incidents.find((i) => i.id === incidentId);
   if (!incident) return res.status(404).json({ error: 'Incident not found' });
 
-  const weather = await fetchLiveWeather(incident.lat, incident.lng, incident.address);
-  const assessment = computeDeterministicRisk(incident, weather);
+  const actor = req.actor!;
+  const result = await reassessIncidentNow({
+    incidentId: incident.id,
+    reason: String(req.body?.reason || 'manual_risk_assessment'),
+    assessmentSource: 'manual',
+    actorName: actor.name,
+    actorRole: actor.role,
+    orgId: actor.orgId,
+    forceWeatherRefresh: Boolean(req.body?.forceWeatherRefresh),
+    simulateWeatherOutage: Boolean(req.body?.simulateWeatherOutage),
+  });
 
-  store.state.riskAssessments.unshift(assessment);
-  if (store.state.riskAssessments.length > 100) store.state.riskAssessments.length = 100;
-  incident.riskScore = assessment.overallScore;
-  incident.updatedAt = assessment.createdAt;
-  store.save();
+  res.json({
+    assessment: result.assessment,
+    weather: result.weather,
+    alertsTriggered: result.alertsTriggered,
+  });
+});
+
+api.get('/risks/:assessment_id', (req, res) => {
+  const assessmentId = getParam(req.params.assessment_id);
+  const assessment = store.state.riskAssessments.find((r) => r.id === assessmentId);
+  if (!assessment) return res.status(404).json({ error: 'Risk assessment not found' });
+  const briefing = store.state.aiRiskAnalyses.find((b) => b.assessment_id === assessment.id) || null;
+  res.json({ assessment, briefing });
+});
+
+api.get('/incidents/:id/risk-history', (req, res) => {
+  const id = getParam(req.params.id);
+  const inc = store.state.incidents.find((i) => i.id === id);
+  if (!inc) return res.status(404).json({ error: 'Incident not found' });
+
+  const history = store.state.riskAssessments.filter((r) => r.incidentId === inc.id);
+  const briefings = store.state.aiRiskAnalyses.filter((b) => b.incident_id === inc.id);
+  res.json({ incidentId: inc.id, assessments: history, aiBriefings: briefings });
+});
+
+api.post('/incidents/:id/risk-explanation', requirePermission('ai:run'), async (req: AuthedRequest, res) => {
+  const id = getParam(req.params.id);
+  const inc = store.state.incidents.find((i) => i.id === id);
+  if (!inc) return res.status(404).json({ error: 'Incident not found' });
 
   const actor = req.actor!;
+  let history = store.state.riskAssessments.filter((r) => r.incidentId === inc.id);
+  let latestWeather: ReturnType<typeof store.state.weatherObservations.find> = undefined;
+
+  if (history.length === 0) {
+    const assessed = await reassessIncidentNow({
+      incidentId: inc.id,
+      reason: 'pre_explanation_baseline',
+      assessmentSource: 'manual',
+      actorName: actor.name,
+      actorRole: actor.role,
+      orgId: actor.orgId,
+    });
+    history = [assessed.assessment];
+    latestWeather = assessed.weather;
+  }
+
+  const latestAssessment = history[0];
+  const previousAssessment = history[1] || null;
+  if (!latestWeather && latestAssessment.weatherObservationId) {
+    latestWeather = store.state.weatherObservations.find((w) => w.id === latestAssessment.weatherObservationId);
+  }
+  const reports = store.state.incidentReports.filter((r) => r.incidentId === inc.id);
+
+  try {
+    const briefing = await generateRiskExplanation({
+      incident: inc,
+      assessment: latestAssessment,
+      previousAssessment,
+      weather: latestWeather || null,
+      reports,
+      model: typeof req.body?.model === 'string' ? req.body.model : undefined,
+    });
+
+    store.addAudit({
+      actor: actor.name,
+      role: actor.role,
+      orgId: actor.orgId,
+      action: 'ai.risk_explanation_generated',
+      entityType: 'incident',
+      entityId: inc.id,
+      summary: `Generated AI Risk Interpretation Briefing (${briefing.model}) for ${inc.title}`,
+      mode: inc.mode,
+    });
+
+    res.json({ briefing, assessment: latestAssessment });
+  } catch (err) {
+    res.status(502).json({
+      error: err instanceof Error ? err.message : 'AI Risk Interpretation failed',
+      requiresHumanReview: true,
+    });
+  }
+});
+
+// ============================================================================
+// 3B. AUTOMATED EMERGENCY ALERT ENGINE ROUTES
+// ============================================================================
+
+api.get('/alerts', (req, res) => {
+  const mode = parseMode(req.query.mode);
+  const status = req.query.status ? String(req.query.status) : null;
+  const severity = req.query.severity ? String(req.query.severity) : null;
+  const incidentId = req.query.incidentId ? String(req.query.incidentId) : null;
+
+  let list = store.state.alerts.filter((a) => a.mode === mode);
+  if (status && status !== 'all') list = list.filter((a) => a.status === status);
+  if (severity && severity !== 'all') list = list.filter((a) => a.severity === severity);
+  if (incidentId) list = list.filter((a) => a.incidentId === incidentId);
+
+  res.json({
+    alerts: list,
+    activeCount: store.state.alerts.filter((a) => a.mode === mode && a.status !== 'RESOLVED').length,
+    criticalActiveCount: store.state.alerts.filter(
+      (a) => a.mode === mode && a.status !== 'RESOLVED' && a.severity === 'critical'
+    ).length,
+  });
+});
+
+api.get('/alerts/:alert_id', (req, res) => {
+  const alertId = getParam(req.params.alert_id);
+  const alert = store.state.alerts.find((a) => a.id === alertId);
+  if (!alert) return res.status(404).json({ error: 'Alert not found' });
+  res.json({ alert });
+});
+
+api.post('/alerts/:alert_id/acknowledge', requirePermission('alert:manage'), (req: AuthedRequest, res) => {
+  const alertId = getParam(req.params.alert_id);
+  const actor = req.actor!;
+  const alert = store.acknowledgeAlert(alertId, actor.name);
+  if (!alert) return res.status(404).json({ error: 'Alert not found' });
+
   store.addAudit({
     actor: actor.name,
     role: actor.role,
     orgId: actor.orgId,
-    action: 'risk.assessed',
-    entityType: 'incident',
-    entityId: incident.id,
-    summary: `Assessed deterministic risk ${assessment.overallScore}/100 (${assessment.band}) for ${incident.title}`,
-    mode: incident.mode,
+    action: 'alert.acknowledged',
+    entityType: 'alert',
+    entityId: alert.id,
+    summary: `Acknowledged alert: ${alert.title}`,
+    mode: alert.mode,
   });
-
-  if (assessment.band === 'Critical' || assessment.band === 'High') {
-    store.addNotification({
-      dedupKey: `${incident.mode}:risk:${incident.id}:${assessment.band}`,
-      userId: 'all',
-      orgId: actor.orgId,
-      eventType: 'risk.threshold_crossed',
-      severity: assessment.band === 'Critical' ? 'critical' : 'high',
-      title: `Risk Threshold Crossed (${assessment.band} ${assessment.overallScore}/100)`,
-      message: `${incident.title}: ${assessment.explanation}`,
-      entityType: 'incident',
-      entityId: incident.id,
-      channel: 'in_app',
-      mode: incident.mode,
-    });
-  }
 
   eventBus.publish({
-    event_type: 'risk.updated',
+    event_type: 'alert.updated',
     organization_id: actor.orgId,
-    entity_id: incident.id,
-    source: 'risk-engine',
-    mode: incident.mode,
-    payload: { assessment, weather },
+    entity_id: alert.id,
+    source: 'alert-engine',
+    mode: alert.mode,
+    payload: { alert },
   });
 
-  res.json({ assessment, weather });
+  res.json({ alert });
+});
+
+api.post('/alerts/:alert_id/resolve', requirePermission('alert:manage'), (req: AuthedRequest, res) => {
+  const alertId = getParam(req.params.alert_id);
+  const actor = req.actor!;
+  const note = typeof req.body?.note === 'string' ? req.body.note : undefined;
+  const alert = store.resolveAlert(alertId, actor.name, note);
+  if (!alert) return res.status(404).json({ error: 'Alert not found' });
+
+  store.addAudit({
+    actor: actor.name,
+    role: actor.role,
+    orgId: actor.orgId,
+    action: 'alert.resolved',
+    entityType: 'alert',
+    entityId: alert.id,
+    summary: `Resolved alert: ${alert.title}`,
+    mode: alert.mode,
+  });
+
+  eventBus.publish({
+    event_type: 'alert.updated',
+    organization_id: actor.orgId,
+    entity_id: alert.id,
+    source: 'alert-engine',
+    mode: alert.mode,
+    payload: { alert },
+  });
+
+  res.json({ alert });
 });
 
 // ============================================================================

@@ -43,7 +43,7 @@ const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 
 function isQueueableApiPath(path: string, method: string): boolean {
   if (!MUTATING_METHODS.has(method.toUpperCase())) return false;
-  if (path.startsWith('/ai/') || path.startsWith('/sync/')) return false;
+  if (path.startsWith('/ai/') || path.startsWith('/sync/') || path.endsWith('/risk-explanation')) return false;
   return true;
 }
 

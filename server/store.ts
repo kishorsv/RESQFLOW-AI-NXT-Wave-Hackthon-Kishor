@@ -2,16 +2,20 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { v4 as uuidv4 } from 'uuid';
 import type {
+  AIRiskBriefing,
+  AlertRecord,
   Allocation,
   AppNotification,
   AuditLog,
   DataMode,
   Dispatch,
   Incident,
+  IncidentReportRecord,
   IntegrationHealth,
   InventoryStock,
   Organization,
   PredictionRecord,
+  ReassessmentJobRecord,
   ReliefRequest,
   RiskAssessment,
   StockMovement,
@@ -22,11 +26,33 @@ import type {
   WeatherObservation,
 } from '../src/shared/types.ts';
 
+export interface RiskWeightConfig {
+  severity: number;
+  environmental: number;
+  humanImpact: number;
+  vulnerability: number;
+  access: number;
+  infrastructure: number;
+}
+
+export const DEFAULT_RISK_WEIGHTS: RiskWeightConfig = {
+  severity: 0.25,
+  environmental: 0.2,
+  humanImpact: 0.2,
+  vulnerability: 0.15,
+  access: 0.1,
+  infrastructure: 0.1,
+};
+
 export interface StoreState {
   organizations: Organization[];
   incidents: Incident[];
+  incidentReports: IncidentReportRecord[];
   weatherObservations: WeatherObservation[];
   riskAssessments: RiskAssessment[];
+  aiRiskAnalyses: AIRiskBriefing[];
+  alerts: AlertRecord[];
+  reassessmentJobs: ReassessmentJobRecord[];
   predictions: PredictionRecord[];
   reliefRequests: ReliefRequest[];
   warehouses: Warehouse[];
@@ -42,8 +68,10 @@ export interface StoreState {
   integrations: IntegrationHealth[];
   settings: {
     priorityWeights: { S: number; N: number; V: number; U: number; A: number };
+    riskWeights: RiskWeightConfig;
     weatherFreshnessSeconds: number;
     inventoryFreshnessSeconds: number;
+    alertCooldownMinutes: number;
   };
   offlineIdempotency: Record<string, OfflineIdempotencyRecord>;
 }
@@ -165,7 +193,7 @@ function createDefaultIntegrations(): IntegrationHealth[] {
 
 export function buildDemoDataset(): Pick<
   StoreState,
-  'incidents' | 'reliefRequests' | 'warehouses' | 'inventory' | 'stockMovements' | 'vehicles' | 'allocations' | 'dispatches' | 'riskAssessments' | 'predictions' | 'notifications'
+  'incidents' | 'incidentReports' | 'reliefRequests' | 'warehouses' | 'inventory' | 'stockMovements' | 'vehicles' | 'allocations' | 'dispatches' | 'riskAssessments' | 'alerts' | 'predictions' | 'notifications'
 > {
   const now = Date.now();
   const ago = (mins: number) => new Date(now - mins * 60_000).toISOString();
@@ -675,29 +703,108 @@ export function buildDemoDataset(): Pick<
       id: 'demo-risk-1',
       incidentId: inc1.id,
       incidentTitle: inc1.title,
-      calculationVersion: 'risk-det-v1.2',
+      calculationVersion: 'risk-det-v2.0',
+      ruleVersion: 'phase3-risk-rules-v2.0',
       overallScore: 86,
       band: 'Critical',
-      environmentalRisk: 88,
-      humanImpactRisk: 91,
+      assessmentStatus: 'COMPLETE',
+      dataCompletenessPct: 100,
+      severityRisk: 95,
+      environmentalRisk: 84,
+      humanImpactRisk: 90,
+      vulnerabilityRisk: 88,
       infrastructureRisk: 84,
       supplyRisk: 78,
-      accessRisk: 85,
+      accessRisk: 82,
       factors: [
-        { key: 'incident_severity', label: 'Incident Severity', rawValue: 'critical', normalizedScore: 95, weight: 0.25, missing: false },
-        { key: 'population_affected', label: 'Population Affected', rawValue: 4850, normalizedScore: 90, weight: 0.2, missing: false },
-        { key: 'vulnerability_ratio', label: 'Vulnerable Population', rawValue: 1120, normalizedScore: 88, weight: 0.15, missing: false },
-        { key: 'rainfall_intensity', label: 'Rainfall / Weather Exposure', rawValue: 'Heavy Rain Trigger', normalizedScore: 84, weight: 0.2, missing: false },
-        { key: 'supply_shortage', label: 'Local Medical Stock Deficit', rawValue: 'Trauma Kits Below Min', normalizedScore: 76, weight: 0.1, missing: false },
-        { key: 'access_disruption', label: 'Access Disruption', rawValue: 'Inundated Approaches', normalizedScore: 82, weight: 0.1, missing: false },
+        { key: 'severity', label: 'Incident Severity', rawValue: 'critical (Level 5)', normalizedScore: 95, weight: 0.25, missing: false, source: 'incident_record' },
+        { key: 'environmental', label: 'Environmental / Weather Exposure', rawValue: 'Heavy Rain Trigger (24mm/h)', normalizedScore: 84, weight: 0.2, missing: false, source: 'weather_engine' },
+        { key: 'human_impact', label: 'Human Impact & Population', rawValue: '4850 people affected', normalizedScore: 90, weight: 0.2, missing: false, source: 'incident_record' },
+        { key: 'vulnerability', label: 'Vulnerable Population Exposure', rawValue: '1120 vulnerable (23.1%)', normalizedScore: 88, weight: 0.15, missing: false, source: 'incident_record' },
+        { key: 'access', label: 'Access & Route Disruption', rawValue: 'Inundated Approaches', normalizedScore: 82, weight: 0.1, missing: false, source: 'geospatial_engine' },
+        { key: 'infrastructure', label: 'Infrastructure Exposure', rawValue: 'flash_flood (18.4 km²)', normalizedScore: 84, weight: 0.1, missing: false, source: 'incident_record' },
       ],
       missingFactors: [],
       incompleteDataWarning: false,
-      confidenceScore: 0.89,
+      confidenceScore: 0.94,
+      assessmentSource: 'incident_creation',
+      assessor: 'Deterministic Risk Engine v2.0',
+      previousAssessmentId: null,
+      riskChange: null,
       sourceIds: [inc1.id, wh1.id],
-      explanation: 'Deterministic system classification (not an official disaster declaration): High population exposure combined with critical severity and below-threshold local trauma kit stock.',
+      explanation: 'Deterministic system classification (not an official disaster declaration): CRITICAL (86/100) driven by critical severity, high affected and vulnerable population, and coastal flood inundation.',
       mode: 'demo',
       createdAt: ago(25),
+    },
+  ];
+
+  const alerts: AlertRecord[] = [
+    {
+      id: 'demo-alert-1',
+      dedupKey: `demo:risk_critical:${inc1.id}`,
+      incidentId: inc1.id,
+      incidentTitle: inc1.title,
+      alertType: 'risk_critical_threshold',
+      severity: 'critical',
+      status: 'ACTIVE',
+      title: `CRITICAL Risk Band Crossed: ${inc1.title}`,
+      message: 'Deterministic risk score reached 86/100 (Critical). Immediate verification of evacuation routes and relief allocation required.',
+      triggerFactor: 'overall_risk_score >= 80',
+      previousValue: 68,
+      currentValue: 86,
+      source: 'deterministic-risk-engine-v2',
+      cooldownMinutes: 15,
+      acknowledgedBy: null,
+      acknowledgedAt: null,
+      resolvedBy: null,
+      resolvedAt: null,
+      resolutionNote: null,
+      mode: 'demo',
+      createdAt: ago(24),
+      updatedAt: ago(24),
+    },
+    {
+      id: 'demo-alert-2',
+      dedupKey: `demo:verify_needed:${inc3.id}`,
+      incidentId: inc3.id,
+      incidentTitle: inc3.title,
+      alertType: 'manual_verification_required',
+      severity: 'warning',
+      status: 'ACTIVE',
+      title: `Field Verification Required: ${inc3.title}`,
+      message: 'Citizen landslide report awaiting commander verification and geological confirmation before resource commitment.',
+      triggerFactor: 'verification_status == pending',
+      previousValue: 'reported',
+      currentValue: 'under_review',
+      source: 'incident-lifecycle-engine',
+      cooldownMinutes: 30,
+      acknowledgedBy: null,
+      acknowledgedAt: null,
+      resolvedBy: null,
+      resolvedAt: null,
+      resolutionNote: null,
+      mode: 'demo',
+      createdAt: ago(38),
+      updatedAt: ago(38),
+    },
+  ];
+
+  const incidentReports: IncidentReportRecord[] = [
+    {
+      id: 'demo-rep-1',
+      incidentId: inc1.id,
+      reporterName: 'Capt. Meera Krishnan',
+      reporterRole: 'field_responder',
+      sourceType: 'field_responder',
+      summary: 'Water level rose 0.6m at Velachery South Bridge over past 40 minutes; two transformers submerged.',
+      peopleAffectedUpdate: 4850,
+      vulnerablePopulationUpdate: 1120,
+      severitySuggestion: 'critical',
+      evidenceUrls: ['/assets/aistudio/Screenshot_2026-11-20_191220_271d894c.png'],
+      lat: 12.9784,
+      lng: 80.2186,
+      mode: 'demo',
+      createdAt: ago(68),
     },
   ];
 
@@ -785,6 +892,7 @@ export function buildDemoDataset(): Pick<
 
   return {
     incidents: [inc1, inc2, inc3],
+    incidentReports,
     reliefRequests: [req1, req2],
     warehouses: [wh1, wh2, wh3],
     inventory,
@@ -793,6 +901,7 @@ export function buildDemoDataset(): Pick<
     allocations: [],
     dispatches,
     riskAssessments,
+    alerts,
     predictions: [],
     notifications,
   };
@@ -803,8 +912,12 @@ function createInitialState(): StoreState {
   return {
     organizations: createDefaultOrganizations(),
     incidents: [...demo.incidents],
+    incidentReports: [...demo.incidentReports],
     weatherObservations: [],
     riskAssessments: [...demo.riskAssessments],
+    aiRiskAnalyses: [],
+    alerts: [...demo.alerts],
+    reassessmentJobs: [],
     predictions: [...demo.predictions],
     reliefRequests: [...demo.reliefRequests],
     warehouses: [...demo.warehouses],
@@ -833,8 +946,10 @@ function createInitialState(): StoreState {
     integrations: createDefaultIntegrations(),
     settings: {
       priorityWeights: { S: 0.3, N: 0.25, V: 0.2, U: 0.15, A: 0.1 },
+      riskWeights: { ...DEFAULT_RISK_WEIGHTS },
       weatherFreshnessSeconds: 900,
       inventoryFreshnessSeconds: 1800,
+      alertCooldownMinutes: 15,
     },
     offlineIdempotency: {},
   };
@@ -857,6 +972,24 @@ class PersistentStore {
           parsed.integrations = createDefaultIntegrations();
           if (!parsed.offlineIdempotency || typeof parsed.offlineIdempotency !== 'object') {
             parsed.offlineIdempotency = {};
+          }
+          if (!Array.isArray(parsed.alerts)) {
+            parsed.alerts = buildDemoDataset().alerts;
+          }
+          if (!Array.isArray(parsed.aiRiskAnalyses)) {
+            parsed.aiRiskAnalyses = [];
+          }
+          if (!Array.isArray(parsed.incidentReports)) {
+            parsed.incidentReports = buildDemoDataset().incidentReports;
+          }
+          if (!Array.isArray(parsed.reassessmentJobs)) {
+            parsed.reassessmentJobs = [];
+          }
+          if (!parsed.settings.riskWeights) {
+            parsed.settings.riskWeights = { ...DEFAULT_RISK_WEIGHTS };
+          }
+          if (typeof parsed.settings.alertCooldownMinutes !== 'number') {
+            parsed.settings.alertCooldownMinutes = 15;
           }
           return parsed;
         }
@@ -929,10 +1062,109 @@ class PersistentStore {
     }
   }
 
+  public triggerAlert(
+    input: Omit<AlertRecord, 'id' | 'status' | 'createdAt' | 'updatedAt' | 'cooldownMinutes'> & {
+      cooldownMinutes?: number;
+      forceBypassCooldown?: boolean;
+    }
+  ): { alert: AlertRecord | null; deduplicated: boolean } {
+    const cooldownMin = input.cooldownMinutes ?? this.state.settings.alertCooldownMinutes ?? 15;
+    const cutoff = Date.now() - cooldownMin * 60_000;
+
+    if (!input.forceBypassCooldown) {
+      const existing = this.state.alerts.find(
+        (a) =>
+          a.dedupKey === input.dedupKey &&
+          a.mode === input.mode &&
+          a.status !== 'RESOLVED' &&
+          new Date(a.createdAt).getTime() > cutoff
+      );
+      if (existing) {
+        return { alert: null, deduplicated: true };
+      }
+    }
+
+    const now = new Date().toISOString();
+    const record: AlertRecord = {
+      id: uuidv4(),
+      dedupKey: input.dedupKey,
+      incidentId: input.incidentId,
+      incidentTitle: input.incidentTitle,
+      alertType: input.alertType,
+      severity: input.severity,
+      status: 'ACTIVE',
+      title: input.title,
+      message: input.message,
+      triggerFactor: input.triggerFactor,
+      previousValue: input.previousValue ?? null,
+      currentValue: input.currentValue ?? null,
+      source: input.source,
+      cooldownMinutes: cooldownMin,
+      acknowledgedBy: null,
+      acknowledgedAt: null,
+      resolvedBy: null,
+      resolvedAt: null,
+      resolutionNote: null,
+      mode: input.mode,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    this.state.alerts.unshift(record);
+    if (this.state.alerts.length > 300) {
+      this.state.alerts.length = 300;
+    }
+
+    // Mirror into notifications feed so existing UI indicators stay in sync
+    this.addNotification({
+      dedupKey: `alert:${record.dedupKey}`,
+      userId: 'all',
+      orgId: 'org-central-cmd',
+      eventType: `alert.${record.alertType}`,
+      severity: record.severity,
+      title: record.title,
+      message: record.message,
+      entityType: record.incidentId ? 'incident' : 'alert',
+      entityId: record.incidentId || record.id,
+      channel: 'in_app',
+      mode: record.mode,
+    });
+
+    this.save();
+    return { alert: record, deduplicated: false };
+  }
+
+  public acknowledgeAlert(alertId: string, actorName: string): AlertRecord | null {
+    const alert = this.state.alerts.find((a) => a.id === alertId);
+    if (!alert) return null;
+    if (alert.status === 'RESOLVED') return alert;
+    const now = new Date().toISOString();
+    alert.status = 'ACKNOWLEDGED';
+    alert.acknowledgedBy = actorName;
+    alert.acknowledgedAt = now;
+    alert.updatedAt = now;
+    this.save();
+    return alert;
+  }
+
+  public resolveAlert(alertId: string, actorName: string, resolutionNote?: string): AlertRecord | null {
+    const alert = this.state.alerts.find((a) => a.id === alertId);
+    if (!alert) return null;
+    const now = new Date().toISOString();
+    alert.status = 'RESOLVED';
+    alert.resolvedBy = actorName;
+    alert.resolvedAt = now;
+    alert.resolutionNote = resolutionNote || 'Resolved by operator';
+    alert.updatedAt = now;
+    this.save();
+    return alert;
+  }
+
   public resetDemoData(): void {
     const keepOp = <T extends { mode: DataMode }>(arr: T[]) => arr.filter((x) => x.mode === 'operational');
     const demo = buildDemoDataset();
     this.state.incidents = [...keepOp(this.state.incidents), ...demo.incidents];
+    this.state.incidentReports = [...keepOp(this.state.incidentReports), ...demo.incidentReports];
     this.state.reliefRequests = [...keepOp(this.state.reliefRequests), ...demo.reliefRequests];
     this.state.warehouses = [...keepOp(this.state.warehouses), ...demo.warehouses];
     this.state.inventory = [...keepOp(this.state.inventory), ...demo.inventory];
@@ -941,6 +1173,8 @@ class PersistentStore {
     this.state.allocations = [...keepOp(this.state.allocations), ...demo.allocations];
     this.state.dispatches = [...keepOp(this.state.dispatches), ...demo.dispatches];
     this.state.riskAssessments = [...keepOp(this.state.riskAssessments), ...demo.riskAssessments];
+    this.state.aiRiskAnalyses = keepOp(this.state.aiRiskAnalyses);
+    this.state.alerts = [...keepOp(this.state.alerts), ...demo.alerts];
     this.state.predictions = [...keepOp(this.state.predictions), ...demo.predictions];
     this.state.notifications = [...keepOp(this.state.notifications), ...demo.notifications];
     this.save();

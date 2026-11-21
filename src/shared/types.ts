@@ -135,37 +135,93 @@ export interface IncidentHistoryEntry {
   newStatus?: IncidentStatus;
 }
 
+export type SeverityLevelNumber = 1 | 2 | 3 | 4 | 5;
+
+export interface DuplicateMatch {
+  duplicateIncidentId: string;
+  title: string;
+  type: IncidentType;
+  status: IncidentStatus;
+  distanceKm: number;
+  timeDiffMinutes: number;
+  similarityFactors: string[];
+  likelihood: 'low' | 'medium' | 'high';
+  recommendation: string;
+}
+
+export interface IncidentReportRecord {
+  id: string;
+  incidentId: string;
+  reporterName: string;
+  reporterRole: UserRole;
+  sourceType: 'citizen' | 'field_responder' | 'agency' | 'sensor' | 'command_desk';
+  summary: string;
+  peopleAffectedUpdate?: number;
+  vulnerablePopulationUpdate?: number;
+  severitySuggestion?: Severity;
+  evidenceUrls: string[];
+  lat?: number;
+  lng?: number;
+  mode: DataMode;
+  createdAt: string;
+}
+
 export interface Incident {
   id: string;
   title: string;
   description: string;
   type: IncidentType;
   severity: Severity;
+  severityLevel?: SeverityLevelNumber;
   status: IncidentStatus;
   lat: number;
   lng: number;
   address: string;
   region: string;
+  district?: string;
+  state?: string;
+  country?: string;
   reportedAt: string;
+  incidentStartTime?: string;
   source: string;
+  sourceType?: 'citizen' | 'field_responder' | 'agency' | 'sensor' | 'command_desk';
   reporter: string;
   peopleAffected: number;
+  familiesAffected?: number;
   vulnerablePopulation: number;
   estimatedImpactAreaKm2: number;
+  infrastructureAffected?: string[];
   immediateNeeds: string[];
   evidenceUrls: string[];
-  verificationStatus: 'unverified' | 'pending' | 'verified';
+  verificationStatus: 'unverified' | 'pending' | 'verified' | 'rejected';
+  rejectedReason?: string;
   riskScore: number | null;
+  riskBand?: RiskBand | null;
   priorityScore: number | null;
   assignedOrgId: string;
   assignedTeam: string;
   mode: DataMode;
   ownerId: string;
   possibleDuplicateOf?: string[];
+  duplicateMatches?: DuplicateMatch[];
+  coordinateWarnings?: string[];
   notes: { id: string; text: string; author: string; createdAt: string }[];
   history: IncidentHistoryEntry[];
   createdAt: string;
   updatedAt: string;
+}
+
+export type WeatherFreshnessCode = 'FRESH' | 'STALE' | 'UNAVAILABLE' | 'INVALID';
+
+export interface WeatherRiskResult {
+  hazardType: 'flood' | 'heat' | 'wind' | 'storm' | 'general';
+  score: number | null;
+  level: RiskBand | 'INSUFFICIENT_DATA';
+  ruleVersion: string;
+  triggeredRules: string[];
+  unavailableFactors: string[];
+  evidence: string[];
+  explanation: string;
 }
 
 export interface WeatherObservation {
@@ -180,8 +236,11 @@ export interface WeatherObservation {
   rainfallMm: number | null;
   precipitationMm: number | null;
   windSpeedKmh: number | null;
+  windGustKmh?: number | null;
   windDirectionDeg: number | null;
   humidityPct: number | null;
+  pressureHpa?: number | null;
+  weatherCode?: number | null;
   condition: string;
   severeTriggers: string[];
   riskClassification: RiskBand;
@@ -190,7 +249,13 @@ export interface WeatherObservation {
   fetchTimestamp: string;
   freshnessLimitSeconds: number;
   freshnessStatus: FreshnessStatus;
-  forecastSummary: { time: string; tempC: number; precipMm: number; windKmh: number }[];
+  freshnessCode?: WeatherFreshnessCode;
+  cacheAgeSeconds?: number;
+  dataQuality?: 'valid' | 'partial' | 'invalid' | 'unavailable';
+  unavailableNotice?: string;
+  weatherRisk?: WeatherRiskResult;
+  forecastSummary: { time: string; tempC: number | null; precipMm: number | null; windKmh: number | null; precipProbPct?: number | null }[];
+  dailyForecast?: { date: string; tempMaxC: number | null; tempMinC: number | null; precipSumMm: number | null; windMaxKmh: number | null }[];
 }
 
 export interface RiskFactorValue {
@@ -200,6 +265,23 @@ export interface RiskFactorValue {
   normalizedScore: number | null;
   weight: number;
   missing: boolean;
+  source?: string;
+}
+
+export type RiskAssessmentStatus = 'COMPLETE' | 'PARTIAL' | 'INSUFFICIENT_DATA';
+
+export interface RiskChangeComparison {
+  previousAssessmentId: string | null;
+  previousScore: number | null;
+  currentScore: number | null;
+  scoreDelta: number | null;
+  previousBand: RiskBand | null;
+  currentBand: RiskBand | null;
+  bandChanged: boolean;
+  criticalThresholdCrossed: boolean;
+  significantJump: boolean;
+  confidenceDeteriorated: boolean;
+  changeDrivers: string[];
 }
 
 export interface RiskAssessment {
@@ -207,22 +289,98 @@ export interface RiskAssessment {
   incidentId: string;
   incidentTitle: string;
   calculationVersion: string;
-  overallScore: number;
-  band: RiskBand;
-  environmentalRisk: number;
-  humanImpactRisk: number;
-  infrastructureRisk: number;
-  supplyRisk: number;
-  accessRisk: number;
+  ruleVersion?: string;
+  overallScore: number | null;
+  band: RiskBand | 'Insufficient Data';
+  assessmentStatus?: RiskAssessmentStatus;
+  dataCompletenessPct?: number;
+  severityRisk?: number | null;
+  environmentalRisk: number | null;
+  humanImpactRisk: number | null;
+  vulnerabilityRisk?: number | null;
+  infrastructureRisk: number | null;
+  supplyRisk: number | null;
+  accessRisk: number | null;
   factors: RiskFactorValue[];
   missingFactors: string[];
   incompleteDataWarning: boolean;
   confidenceScore: number;
+  assessmentSource?: 'manual' | 'auto_reassessment' | 'incident_creation' | 'weather_update' | 'report_update';
+  assessor?: string;
   weatherObservationId?: string;
+  previousAssessmentId?: string | null;
+  riskChange?: RiskChangeComparison | null;
+  aiBriefingId?: string | null;
   sourceIds: string[];
   explanation: string;
   mode: DataMode;
   createdAt: string;
+}
+
+export type AlertStatus = 'TRIGGERED' | 'ACTIVE' | 'ACKNOWLEDGED' | 'RESOLVED';
+
+export interface AlertRecord {
+  id: string;
+  dedupKey: string;
+  incidentId?: string;
+  incidentTitle?: string;
+  alertType:
+    | 'risk_high_threshold'
+    | 'risk_critical_threshold'
+    | 'risk_significant_increase'
+    | 'weather_threshold_crossed'
+    | 'incident_severity_increased'
+    | 'weather_provider_degraded'
+    | 'incomplete_risk_assessment'
+    | 'manual_verification_required';
+  severity: 'info' | 'warning' | 'high' | 'critical';
+  status: AlertStatus;
+  title: string;
+  message: string;
+  triggerFactor: string;
+  previousValue?: string | number | null;
+  currentValue?: string | number | null;
+  source: string;
+  cooldownMinutes: number;
+  acknowledgedBy?: string | null;
+  acknowledgedAt?: string | null;
+  resolvedBy?: string | null;
+  resolvedAt?: string | null;
+  resolutionNote?: string | null;
+  mode: DataMode;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AIRiskBriefing {
+  id: string;
+  incident_id: string;
+  assessment_id: string;
+  summary: string;
+  risk_drivers: string[];
+  potential_escalation: string[];
+  recommended_actions: string[];
+  verification_required: string[];
+  missing_information: string[];
+  evidence_references: string[];
+  uncertainty: string;
+  generated_at: string;
+  model: string;
+  requires_human_review: true;
+  mode: DataMode;
+}
+
+export interface ReassessmentJobRecord {
+  id: string;
+  incidentId: string;
+  reason: string;
+  actor: string;
+  status: 'queued' | 'running' | 'completed' | 'superseded' | 'failed';
+  attempts: number;
+  assessmentId?: string;
+  error?: string;
+  createdAt: string;
+  completedAt?: string;
 }
 
 export interface PredictionRecord {

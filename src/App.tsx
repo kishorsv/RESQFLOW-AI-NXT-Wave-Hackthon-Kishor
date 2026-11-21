@@ -8,6 +8,7 @@ import {
   Bot,
   Box,
   Building2,
+  Compass,
   Cpu,
   Flame,
   FolderKanban,
@@ -39,6 +40,7 @@ import {
   testFirestoreConnection,
 } from './lib/firebase';
 import type {
+  AlertRecord,
   Allocation,
   AppNotification,
   DataMode,
@@ -64,6 +66,7 @@ import { AdminOrgSettingsView, NotificationsView } from './components/views/Noti
 import { OverviewView } from './components/views/OverviewView';
 import { ReliefRequestsView } from './components/views/ReliefRequestsView';
 import { RiskIntelligenceView } from './components/views/RiskIntelligenceView';
+import { Tactical3DTwinView } from './components/views/Tactical3DTwinView';
 import { WarehousesInventoryView } from './components/views/WarehousesInventoryView';
 import { WorkspaceHubView } from './components/views/WorkspaceHubView';
 
@@ -77,6 +80,7 @@ interface NavItem {
 const NAV_ITEMS: NavItem[] = [
   { id: 'overview', label: 'Command Overview', group: 'Operations', icon: LayoutDashboard },
   { id: 'map', label: 'Live Emergency Map', group: 'Operations', icon: MapIcon },
+  { id: 'tactical-3d', label: '3D Tactical Twin', group: 'Operations', icon: Compass },
   { id: 'incidents', label: 'Incidents', group: 'Operations', icon: ShieldAlert },
   { id: 'risk', label: 'Risk & Weather Intel', group: 'Operations', icon: Gauge },
   { id: 'relief', label: 'Relief Requests', group: 'Supply Chain', icon: Flame },
@@ -90,7 +94,7 @@ const NAV_ITEMS: NavItem[] = [
   { id: 'agents', label: 'Agent & Media Studio', group: 'Intelligence', icon: Cpu },
   { id: 'workspace', label: 'Google Workspace Hub', group: 'Collaboration', icon: FolderKanban },
   { id: 'analytics', label: 'Analytics & CSV', group: 'Collaboration', icon: BarChart3 },
-  { id: 'notifications', label: 'Notifications', group: 'Governance', icon: Bell },
+  { id: 'notifications', label: 'Alerts & Notifications', group: 'Governance', icon: Bell },
   { id: 'organizations', label: 'Organizations', group: 'Governance', icon: Building2 },
   { id: 'admin', label: 'Admin & Health', group: 'Governance', icon: Shield },
   { id: 'settings', label: 'System Settings', group: 'Governance', icon: Settings },
@@ -123,6 +127,7 @@ export default function App() {
   const [vehicles, setVehicles] = useState<Vehicle[]>([]);
   const [dispatches, setDispatches] = useState<Dispatch[]>([]);
   const [notifications, setNotifications] = useState<AppNotification[]>([]);
+  const [alerts, setAlerts] = useState<AlertRecord[]>([]);
   const [aiTasks, setAiTasks] = useState<StructuredAIAgentOutput[]>([]);
   const [analytics, setAnalytics] = useState<any>(null);
   const [integrations, setIntegrations] = useState<IntegrationHealth[]>([]);
@@ -172,7 +177,7 @@ export default function App() {
 
   const fetchAllData = useCallback(async () => {
     try {
-      const [inc, req, wh, inv, alloc, veh, dsp, notif, tasks, an, health] = await Promise.all([
+      const [inc, req, wh, inv, alloc, veh, dsp, notif, alrt, tasks, an, health] = await Promise.all([
         apiRequest<{ incidents: Incident[] }>(`/incidents?mode=${mode}`),
         apiRequest<{ requests: ReliefRequest[] }>(`/relief-requests?mode=${mode}`),
         apiRequest<{ warehouses: Warehouse[] }>(`/warehouses?mode=${mode}`),
@@ -181,6 +186,7 @@ export default function App() {
         apiRequest<{ vehicles: Vehicle[] }>(`/vehicles?mode=${mode}`),
         apiRequest<{ dispatches: Dispatch[] }>(`/dispatches?mode=${mode}`),
         apiRequest<{ notifications: AppNotification[] }>(`/notifications?mode=${mode}`),
+        apiRequest<{ alerts: AlertRecord[] }>(`/alerts?mode=${mode}`),
         apiRequest<{ tasks: StructuredAIAgentOutput[] }>(`/ai/tasks?mode=${mode}`),
         apiRequest(`/analytics/overview?mode=${mode}`),
         apiRequest<{ integrations: IntegrationHealth[] }>('/health/integrations'),
@@ -194,6 +200,7 @@ export default function App() {
       setVehicles(veh.vehicles);
       setDispatches(dsp.dispatches);
       setNotifications(notif.notifications);
+      setAlerts(alrt.alerts);
       setAiTasks(tasks.tasks);
       setAnalytics(an);
       setIntegrations(health.integrations);
@@ -232,7 +239,8 @@ export default function App() {
     }
   };
 
-  const unreadAlerts = notifications.filter((n) => !n.read).length;
+  const activeAlertCount = alerts.filter((a) => a.status !== 'RESOLVED').length;
+  const unreadAlerts = Math.max(activeAlertCount, notifications.filter((n) => !n.read).length);
   const groups = Array.from(new Set(NAV_ITEMS.map((i) => i.group)));
 
   const renderSidebarContent = () => (
@@ -516,6 +524,15 @@ export default function App() {
                 mapsQuotaExceeded={mapsQuotaExceeded}
               />
             )}
+            {activeView === 'tactical-3d' && (
+              <Tactical3DTwinView
+                mode={mode}
+                incidents={incidents}
+                warehouses={warehouses}
+                dispatches={dispatches}
+                onOpenIncidents={() => setActiveView('incidents')}
+              />
+            )}
             {activeView === 'incidents' && (
               <IncidentsView mode={mode} incidents={incidents} onRefresh={fetchAllData} />
             )}
@@ -580,7 +597,12 @@ export default function App() {
             )}
             {activeView === 'analytics' && <AnalyticsView mode={mode} analytics={analytics} />}
             {activeView === 'notifications' && (
-              <NotificationsView mode={mode} notifications={notifications} onRefresh={fetchAllData} />
+              <NotificationsView
+                mode={mode}
+                notifications={notifications}
+                alerts={alerts}
+                onRefresh={fetchAllData}
+              />
             )}
             {(activeView === 'organizations' || activeView === 'admin' || activeView === 'settings') && (
               <AdminOrgSettingsView

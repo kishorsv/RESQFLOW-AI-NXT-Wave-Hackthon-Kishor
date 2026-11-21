@@ -7,9 +7,10 @@ import {
   useMap,
 } from '@vis.gl/react-google-maps';
 import {
+  AlertTriangle,
   CloudRain,
+  Filter,
   Layers,
-  MapPin,
   Navigation,
   RefreshCw,
   ShieldAlert,
@@ -37,6 +38,19 @@ interface EmergencyMapViewProps {
 
 const GOOGLE_MAPS_API_KEY = import.meta.env.VITE_GOOGLE_MAPS_API_KEY || '';
 
+function isValidCoord(lat: unknown, lng: unknown): boolean {
+  return (
+    typeof lat === 'number' &&
+    typeof lng === 'number' &&
+    Number.isFinite(lat) &&
+    Number.isFinite(lng) &&
+    lat >= -90 &&
+    lat <= 90 &&
+    lng >= -180 &&
+    lng <= 180
+  );
+}
+
 // Draws route polylines cleanly on the active Google Map instance
 const RoutePolylinesOverlay: React.FC<{ dispatches: Dispatch[]; visible: boolean }> = ({
   dispatches,
@@ -50,8 +64,10 @@ const RoutePolylinesOverlay: React.FC<{ dispatches: Dispatch[]; visible: boolean
     const polylines: { setMap: (m: unknown) => void }[] = [];
     for (const d of dispatches) {
       if (d.route?.geometry && d.route.geometry.length >= 2) {
+        const validPath = d.route.geometry.filter((pt) => isValidCoord(pt.lat, pt.lng));
+        if (validPath.length < 2) continue;
         const poly = new g.maps.Polyline({
-          path: d.route.geometry,
+          path: validPath,
           geodesic: true,
           strokeColor: '#06b6d4',
           strokeOpacity: 0.9,
@@ -91,21 +107,77 @@ export const EmergencyMapView: React.FC<EmergencyMapViewProps> = ({
     dispatches: true,
     routes: true,
   });
+
+  // Phase 3 Multi-Facet Map Filters
+  const [typeFilter, setTypeFilter] = useState<string>('all');
+  const [severityFilter, setSeverityFilter] = useState<string>('all');
+  const [statusFilter, setStatusFilter] = useState<string>('all');
+  const [verificationFilter, setVerificationFilter] = useState<string>('all');
+  const [riskBandFilter, setRiskBandFilter] = useState<string>('all');
+  const [dateWindow, setDateWindow] = useState<'all' | '24h' | '7d'>('all');
+
   const [selected, setSelected] = useState<SelectedMarker>(null);
   const [weather, setWeather] = useState<WeatherObservation | null>(null);
   const [loadingWeather, setLoadingWeather] = useState(false);
 
-  const defaultCenter = useMemo(() => {
-    if (incidents[0]) return { lat: incidents[0].lat, lng: incidents[0].lng };
-    if (warehouses[0]) return { lat: warehouses[0].lat, lng: warehouses[0].lng };
-    return { lat: 12.9784, lng: 80.2186 };
-  }, [incidents, warehouses]);
+  const incidentTypesPresent = useMemo(
+    () => Array.from(new Set(incidents.map((i) => i.type))).sort(),
+    [incidents]
+  );
 
-  const queryWeatherAt = async (lat: number, lng: number, label: string) => {
+  const filteredIncidents = useMemo(() => {
+    const nowMs = Date.now();
+    return incidents.filter((inc) => {
+      if (!isValidCoord(inc.lat, inc.lng)) return false;
+      if (typeFilter !== 'all' && inc.type !== typeFilter) return false;
+      if (severityFilter !== 'all' && inc.severity !== severityFilter) return false;
+      if (statusFilter !== 'all' && inc.status !== statusFilter) return false;
+      if (verificationFilter !== 'all' && inc.verificationStatus !== verificationFilter) return false;
+      if (riskBandFilter !== 'all') {
+        const band = (inc.riskBand || 'Unscored').toLowerCase();
+        if (band !== riskBandFilter.toLowerCase()) return false;
+      }
+      if (dateWindow !== 'all') {
+        const reportedMs = new Date(inc.reportedAt).getTime();
+        const maxAgeMs = dateWindow === '24h' ? 24 * 3600 * 1000 : 7 * 24 * 3600 * 1000;
+        if (!Number.isNaN(reportedMs) && nowMs - reportedMs > maxAgeMs) return false;
+      }
+      return true;
+    });
+  }, [incidents, typeFilter, severityFilter, statusFilter, verificationFilter, riskBandFilter, dateWindow]);
+
+  const invalidCoordCount = useMemo(
+    () => incidents.filter((i) => !isValidCoord(i.lat, i.lng)).length,
+    [incidents]
+  );
+
+  const validWarehouses = useMemo(
+    () => warehouses.filter((w) => isValidCoord(w.lat, w.lng)),
+    [warehouses]
+  );
+
+  const validRequests = useMemo(
+    () => reliefRequests.filter((r) => isValidCoord(r.lat, r.lng)),
+    [reliefRequests]
+  );
+
+  const validDispatches = useMemo(
+    () => dispatches.filter((d) => isValidCoord(d.currentLat, d.currentLng)),
+    [dispatches]
+  );
+
+  const defaultCenter = useMemo(() => {
+    if (filteredIncidents[0]) return { lat: filteredIncidents[0].lat, lng: filteredIncidents[0].lng };
+    if (validWarehouses[0]) return { lat: validWarehouses[0].lat, lng: validWarehouses[0].lng };
+    return { lat: 12.9784, lng: 80.2186 };
+  }, [filteredIncidents, validWarehouses]);
+
+  const queryWeatherAt = async (lat: number, lng: number, label: string, forceRefresh = false) => {
+    if (!isValidCoord(lat, lng)) return;
     setLoadingWeather(true);
     try {
       const res = await apiRequest<{ observation: WeatherObservation }>(
-        `/weather?lat=${lat}&lng=${lng}&locationName=${encodeURIComponent(label)}`
+        `/weather/current?lat=${lat}&lng=${lng}&locationName=${encodeURIComponent(label)}&forceRefresh=${forceRefresh}`
       );
       setWeather(res.observation);
     } catch {
@@ -116,7 +188,7 @@ export const EmergencyMapView: React.FC<EmergencyMapViewProps> = ({
   };
 
   useEffect(() => {
-    queryWeatherAt(defaultCenter.lat, defaultCenter.lng, incidents[0]?.region || 'Operations Sector');
+    queryWeatherAt(defaultCenter.lat, defaultCenter.lng, filteredIncidents[0]?.region || 'Operations Sector');
   }, [mode]);
 
   const canRenderGoogleMap = Boolean(GOOGLE_MAPS_API_KEY) && !mapsQuotaExceeded;
@@ -129,16 +201,16 @@ export const EmergencyMapView: React.FC<EmergencyMapViewProps> = ({
             Live Emergency Map &amp; Geospatial Operations
           </h1>
           <p className="text-xs text-slate-500 dark:text-slate-400">
-            Google Maps Platform tactical view · Decision-support visualization (verify road conditions locally before dispatch)
+            Google Maps Platform tactical view · Phase 3 risk-filtered markers &amp; live Open-Meteo sector intelligence
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2 text-xs">
           {(
             [
-              ['incidents', 'Incidents', incidents.length],
-              ['warehouses', 'Warehouses', warehouses.length],
-              ['requests', 'Relief Requests', reliefRequests.length],
-              ['dispatches', 'Dispatches', dispatches.length],
+              ['incidents', 'Incidents', filteredIncidents.length],
+              ['warehouses', 'Warehouses', validWarehouses.length],
+              ['requests', 'Relief Requests', validRequests.length],
+              ['dispatches', 'Dispatches', validDispatches.length],
               ['routes', 'Route Polylines', dispatches.filter((d) => d.route).length],
             ] as const
           ).map(([key, label, count]) => (
@@ -158,6 +230,110 @@ export const EmergencyMapView: React.FC<EmergencyMapViewProps> = ({
         </div>
       </div>
 
+      {/* Phase 3 Geospatial Filter Bar */}
+      <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/80 p-3 flex flex-wrap items-center gap-2.5 text-xs">
+        <div className="flex items-center gap-1.5 text-slate-500 font-medium mr-1">
+          <Filter className="w-3.5 h-3.5 text-cyan-500" />
+          Incident Filters:
+        </div>
+        <select
+          value={typeFilter}
+          onChange={(e) => setTypeFilter(e.target.value)}
+          className="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-800 dark:text-slate-200"
+        >
+          <option value="all">All Hazard Types</option>
+          {incidentTypesPresent.map((t) => (
+            <option key={t} value={t}>
+              {t.replace(/_/g, ' ')}
+            </option>
+          ))}
+        </select>
+        <select
+          value={severityFilter}
+          onChange={(e) => setSeverityFilter(e.target.value)}
+          className="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-800 dark:text-slate-200"
+        >
+          <option value="all">All Severities</option>
+          {['critical', 'high', 'medium', 'low'].map((s) => (
+            <option key={s} value={s}>
+              Severity: {s.toUpperCase()}
+            </option>
+          ))}
+        </select>
+        <select
+          value={riskBandFilter}
+          onChange={(e) => setRiskBandFilter(e.target.value)}
+          className="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-800 dark:text-slate-200"
+        >
+          <option value="all">All Risk Bands</option>
+          {['Critical', 'High', 'Elevated', 'Guarded', 'Low', 'Unscored'].map((b) => (
+            <option key={b} value={b}>
+              Risk: {b}
+            </option>
+          ))}
+        </select>
+        <select
+          value={statusFilter}
+          onChange={(e) => setStatusFilter(e.target.value)}
+          className="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-800 dark:text-slate-200"
+        >
+          <option value="all">All Statuses</option>
+          {['reported', 'under_review', 'verified', 'active', 'escalated', 'contained', 'resolved', 'archived'].map((st) => (
+            <option key={st} value={st}>
+              {st.replace(/_/g, ' ')}
+            </option>
+          ))}
+        </select>
+        <select
+          value={verificationFilter}
+          onChange={(e) => setVerificationFilter(e.target.value)}
+          className="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-800 dark:text-slate-200"
+        >
+          <option value="all">All Verification</option>
+          {['verified', 'unverified', 'pending', 'rejected'].map((v) => (
+            <option key={v} value={v}>
+              {v.toUpperCase()}
+            </option>
+          ))}
+        </select>
+        <select
+          value={dateWindow}
+          onChange={(e) => setDateWindow(e.target.value as 'all' | '24h' | '7d')}
+          className="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-800 dark:text-slate-200"
+        >
+          <option value="all">All Time</option>
+          <option value="24h">Last 24 Hours</option>
+          <option value="7d">Last 7 Days</option>
+        </select>
+        {(typeFilter !== 'all' ||
+          severityFilter !== 'all' ||
+          statusFilter !== 'all' ||
+          verificationFilter !== 'all' ||
+          riskBandFilter !== 'all' ||
+          dateWindow !== 'all') && (
+          <button
+            type="button"
+            onClick={() => {
+              setTypeFilter('all');
+              setSeverityFilter('all');
+              setStatusFilter('all');
+              setVerificationFilter('all');
+              setRiskBandFilter('all');
+              setDateWindow('all');
+            }}
+            className="px-2.5 py-1.5 rounded-lg border border-cyan-500/40 text-cyan-600 dark:text-cyan-400 hover:bg-cyan-500/10"
+          >
+            Reset Filters
+          </button>
+        )}
+        {invalidCoordCount > 0 && (
+          <span className="ml-auto text-amber-600 dark:text-amber-400 font-mono text-[11px] flex items-center gap-1">
+            <AlertTriangle className="w-3.5 h-3.5" />
+            {invalidCoordCount} incident(s) excluded (invalid coordinates)
+          </span>
+        )}
+      </div>
+
       <div className="grid lg:grid-cols-4 gap-4">
         {/* Main Map Canvas */}
         <div className="lg:col-span-3 rounded-xl border border-slate-200 dark:border-slate-800 overflow-hidden bg-slate-900 min-h-[540px] relative">
@@ -174,7 +350,7 @@ export const EmergencyMapView: React.FC<EmergencyMapViewProps> = ({
                 <RoutePolylinesOverlay dispatches={dispatches} visible={layers.routes} />
 
                 {layers.incidents &&
-                  incidents.map((inc) => (
+                  filteredIncidents.map((inc) => (
                     <AdvancedMarker
                       key={inc.id}
                       position={{ lat: inc.lat, lng: inc.lng }}
@@ -186,11 +362,13 @@ export const EmergencyMapView: React.FC<EmergencyMapViewProps> = ({
                     >
                       <div
                         className={`w-7 h-7 rounded-full border-2 border-white shadow-lg flex items-center justify-center text-white ${
-                          inc.severity === 'critical'
+                          inc.riskBand === 'Critical' || inc.severity === 'critical'
                             ? 'bg-red-600'
-                            : inc.severity === 'high'
+                            : inc.riskBand === 'High' || inc.severity === 'high'
                             ? 'bg-orange-500'
-                            : 'bg-amber-500'
+                            : inc.riskBand === 'Elevated' || inc.severity === 'medium'
+                            ? 'bg-amber-500'
+                            : 'bg-cyan-600'
                         }`}
                       >
                         <ShieldAlert className="w-3.5 h-3.5" />
@@ -199,7 +377,7 @@ export const EmergencyMapView: React.FC<EmergencyMapViewProps> = ({
                   ))}
 
                 {layers.warehouses &&
-                  warehouses.map((wh) => (
+                  validWarehouses.map((wh) => (
                     <AdvancedMarker
                       key={wh.id}
                       position={{ lat: wh.lat, lng: wh.lng }}
@@ -213,7 +391,7 @@ export const EmergencyMapView: React.FC<EmergencyMapViewProps> = ({
                   ))}
 
                 {layers.requests &&
-                  reliefRequests.map((req) => (
+                  validRequests.map((req) => (
                     <AdvancedMarker
                       key={req.id}
                       position={{ lat: req.lat, lng: req.lng }}
@@ -227,20 +405,18 @@ export const EmergencyMapView: React.FC<EmergencyMapViewProps> = ({
                   ))}
 
                 {layers.dispatches &&
-                  dispatches
-                    .filter((d) => d.currentLat !== null && d.currentLng !== null)
-                    .map((dsp) => (
-                      <AdvancedMarker
-                        key={dsp.id}
-                        position={{ lat: dsp.currentLat!, lng: dsp.currentLng! }}
-                        title={dsp.vehicleCallsign}
-                        onClick={() => setSelected({ kind: 'dispatch', item: dsp })}
-                      >
-                        <div className="w-7 h-7 rounded-full border-2 border-white shadow-lg bg-cyan-600 text-white flex items-center justify-center">
-                          <Truck className="w-3.5 h-3.5" />
-                        </div>
-                      </AdvancedMarker>
-                    ))}
+                  validDispatches.map((dsp) => (
+                    <AdvancedMarker
+                      key={dsp.id}
+                      position={{ lat: dsp.currentLat!, lng: dsp.currentLng! }}
+                      title={dsp.vehicleCallsign}
+                      onClick={() => setSelected({ kind: 'dispatch', item: dsp })}
+                    >
+                      <div className="w-7 h-7 rounded-full border-2 border-white shadow-lg bg-cyan-600 text-white flex items-center justify-center">
+                        <Truck className="w-3.5 h-3.5" />
+                      </div>
+                    </AdvancedMarker>
+                  ))}
 
                 {selected && (
                   <InfoWindow
@@ -265,17 +441,25 @@ export const EmergencyMapView: React.FC<EmergencyMapViewProps> = ({
                           ? selected.item.locationName
                           : selected.item.vehicleCallsign}
                       </div>
-                      <div className="text-xs text-slate-600">
-                        {selected.kind === 'incident' &&
-                          `${selected.item.severity.toUpperCase()} · ${selected.item.peopleAffected} affected · Risk ${
-                            selected.item.riskScore ?? 'Pending'
-                          }`}
+                      <div className="text-xs text-slate-600 space-y-0.5">
+                        {selected.kind === 'incident' && (
+                          <>
+                            <div>
+                              {selected.item.severity.toUpperCase()} (L{selected.item.severityLevel ?? 3}) ·{' '}
+                              {selected.item.status.toUpperCase()} · {selected.item.verificationStatus.toUpperCase()}
+                            </div>
+                            <div>
+                              Risk: {selected.item.riskScore !== null ? `${selected.item.riskScore}/100` : 'Unscored'}
+                              {selected.item.riskBand ? ` (${selected.item.riskBand})` : ''} ·{' '}
+                              {selected.item.peopleAffected.toLocaleString()} affected
+                            </div>
+                          </>
+                        )}
                         {selected.kind === 'warehouse' &&
                           `${selected.item.status.toUpperCase()} · ${selected.item.region}`}
                         {selected.kind === 'request' &&
                           `Priority ${selected.item.priorityScore}/100 (${selected.item.priorityCategory}) · ${selected.item.status}`}
-                        {selected.kind === 'dispatch' &&
-                          `${selected.item.status} · ${selected.item.gpsLabel}`}
+                        {selected.kind === 'dispatch' && `${selected.item.status} · ${selected.item.gpsLabel}`}
                       </div>
                     </div>
                   </InfoWindow>
@@ -291,7 +475,7 @@ export const EmergencyMapView: React.FC<EmergencyMapViewProps> = ({
                   : 'Google Maps API Key Not Active — Coordinate List Mode'}
               </div>
               <p className="text-xs text-slate-400 max-w-md">
-                Use the right-hand Tactical Inspector to review live coordinates, Open-Meteo weather telemetry, and route status.
+                Use the right-hand Tactical Inspector to review filtered coordinates, live Open-Meteo weather telemetry, and route status.
               </p>
             </div>
           )}
@@ -307,10 +491,10 @@ export const EmergencyMapView: React.FC<EmergencyMapViewProps> = ({
               </div>
               <button
                 type="button"
-                onClick={() => queryWeatherAt(defaultCenter.lat, defaultCenter.lng, 'Operations Sector')}
+                onClick={() => queryWeatherAt(defaultCenter.lat, defaultCenter.lng, 'Operations Sector', true)}
                 disabled={loadingWeather}
                 className="text-slate-400 hover:text-cyan-500"
-                title="Refresh Open-Meteo telemetry"
+                title="Force refresh Open-Meteo telemetry"
               >
                 <RefreshCw className={`w-3.5 h-3.5 ${loadingWeather ? 'animate-spin' : ''}`} />
               </button>
@@ -318,6 +502,11 @@ export const EmergencyMapView: React.FC<EmergencyMapViewProps> = ({
             {weather ? (
               <div className="space-y-2 text-xs">
                 <div className="font-medium text-slate-800 dark:text-slate-100">{weather.locationName}</div>
+                {weather.unavailableNotice && (
+                  <div className="p-2 rounded-lg border border-amber-500/40 bg-amber-500/10 text-[11px] text-amber-700 dark:text-amber-300">
+                    {weather.unavailableNotice}
+                  </div>
+                )}
                 <div className="grid grid-cols-2 gap-2 tabular-nums">
                   <div className="p-2 rounded-lg bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800">
                     <div className="text-slate-500">Temp</div>
@@ -339,13 +528,20 @@ export const EmergencyMapView: React.FC<EmergencyMapViewProps> = ({
                   </div>
                   <div className="p-2 rounded-lg bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800">
                     <div className="text-slate-500">Freshness</div>
-                    <div className="text-sm font-semibold uppercase text-emerald-600 dark:text-emerald-400">
-                      {weather.freshnessStatus}
+                    <div
+                      className={`text-sm font-semibold uppercase ${
+                        (weather.freshnessCode || 'FRESH') === 'FRESH'
+                          ? 'text-emerald-600 dark:text-emerald-400'
+                          : 'text-amber-600 dark:text-amber-400'
+                      }`}
+                    >
+                      {weather.freshnessCode || weather.freshnessStatus}
                     </div>
                   </div>
                 </div>
                 <div className="text-[11px] text-slate-500 dark:text-slate-400">
                   {weather.provider} · {weather.condition}
+                  {typeof weather.cacheAgeSeconds === 'number' ? ` · Age ${weather.cacheAgeSeconds}s` : ''}
                 </div>
               </div>
             ) : (
@@ -356,9 +552,9 @@ export const EmergencyMapView: React.FC<EmergencyMapViewProps> = ({
           <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/80 p-4 space-y-2.5 max-h-[310px] overflow-y-auto">
             <div className="text-sm font-semibold text-slate-900 dark:text-white flex items-center gap-2">
               <Navigation className="w-4 h-4 text-cyan-500" />
-              Active Geo Entities
+              Active Geo Entities ({filteredIncidents.length + validWarehouses.length})
             </div>
-            {incidents.map((inc) => (
+            {filteredIncidents.map((inc) => (
               <button
                 key={inc.id}
                 type="button"
@@ -370,14 +566,19 @@ export const EmergencyMapView: React.FC<EmergencyMapViewProps> = ({
               >
                 <div className="flex items-center justify-between text-xs font-medium text-slate-900 dark:text-slate-100">
                   <span className="truncate pr-2">{inc.title}</span>
-                  <span className="font-mono text-[10px] uppercase text-red-500">{inc.severity}</span>
+                  <span className="font-mono text-[10px] uppercase text-red-500 shrink-0">
+                    {inc.riskBand || inc.severity}
+                  </span>
                 </div>
-                <div className="text-[11px] font-mono text-slate-500 tabular-nums">
-                  {inc.lat.toFixed(4)}, {inc.lng.toFixed(4)}
+                <div className="flex items-center justify-between text-[11px] font-mono text-slate-500 tabular-nums">
+                  <span>
+                    {inc.lat.toFixed(4)}, {inc.lng.toFixed(4)}
+                  </span>
+                  <span>{inc.verificationStatus}</span>
                 </div>
               </button>
             ))}
-            {warehouses.map((wh) => (
+            {validWarehouses.map((wh) => (
               <button
                 key={wh.id}
                 type="button"

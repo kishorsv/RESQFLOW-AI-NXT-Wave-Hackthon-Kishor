@@ -5,6 +5,9 @@ import {
   Bell,
   Building2,
   CheckCheck,
+  CheckCircle2,
+  CloudRain,
+  Cpu,
   Database,
   RotateCcw,
   Shield,
@@ -13,6 +16,7 @@ import {
 import { apiRequest } from '../../lib/api';
 import { ConfirmModal } from '../ConfirmModal';
 import type {
+  AlertRecord,
   AppNotification,
   AuditLog,
   DataMode,
@@ -24,9 +28,66 @@ import type {
 export const NotificationsView: React.FC<{
   mode: DataMode;
   notifications: AppNotification[];
+  alerts?: AlertRecord[];
   onRefresh: () => void;
-}> = ({ mode, notifications, onRefresh }) => {
+}> = ({ mode, notifications, alerts: externalAlerts, onRefresh }) => {
   const [sevFilter, setSevFilter] = useState<string>('all');
+  const [alertStatusFilter, setAlertStatusFilter] = useState<string>('all');
+  const [alerts, setAlerts] = useState<AlertRecord[]>(externalAlerts || []);
+  const [busyAlertId, setBusyAlertId] = useState<string | null>(null);
+  const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+
+  useEffect(() => {
+    if (externalAlerts) {
+      setAlerts(externalAlerts);
+    } else {
+      apiRequest<{ alerts: AlertRecord[] }>(`/alerts?mode=${mode}`)
+        .then((r) => setAlerts(r.alerts))
+        .catch(() => {});
+    }
+  }, [mode, externalAlerts]);
+
+  const reloadAlerts = async () => {
+    try {
+      const r = await apiRequest<{ alerts: AlertRecord[] }>(`/alerts?mode=${mode}`);
+      setAlerts(r.alerts);
+    } catch {
+      // ignore
+    }
+  };
+
+  const acknowledgeAlert = async (id: string) => {
+    setBusyAlertId(id);
+    setFeedback(null);
+    try {
+      await apiRequest(`/alerts/${id}/acknowledge`, { method: 'POST', body: {} });
+      setFeedback({ type: 'ok', text: 'Alert acknowledged and logged to operational audit ledger.' });
+      await reloadAlerts();
+      onRefresh();
+    } catch (err) {
+      setFeedback({ type: 'err', text: err instanceof Error ? err.message : 'Failed to acknowledge alert' });
+    } finally {
+      setBusyAlertId(null);
+    }
+  };
+
+  const resolveAlert = async (id: string) => {
+    setBusyAlertId(id);
+    setFeedback(null);
+    try {
+      await apiRequest(`/alerts/${id}/resolve`, {
+        method: 'POST',
+        body: { resolutionNote: 'Resolved via Alert Command Console' },
+      });
+      setFeedback({ type: 'ok', text: 'Alert marked RESOLVED.' });
+      await reloadAlerts();
+      onRefresh();
+    } catch (err) {
+      setFeedback({ type: 'err', text: err instanceof Error ? err.message : 'Failed to resolve alert' });
+    } finally {
+      setBusyAlertId(null);
+    }
+  };
 
   const markRead = async (id: string) => {
     await apiRequest(`/notifications/${id}/read`, { method: 'POST' });
@@ -38,17 +99,24 @@ export const NotificationsView: React.FC<{
     onRefresh();
   };
 
+  const filteredAlerts = alerts.filter((a) => {
+    if (sevFilter !== 'all' && a.severity !== sevFilter) return false;
+    if (alertStatusFilter !== 'all' && a.status !== alertStatusFilter) return false;
+    return true;
+  });
+
   const list = notifications.filter((n) => sevFilter === 'all' || n.severity === sevFilter);
+  const activeAlertsCount = alerts.filter((a) => a.status !== 'RESOLVED').length;
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-6">
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
         <div>
           <h1 className="text-xl font-semibold text-slate-900 dark:text-white">
-            Operational Alert &amp; Notification Center
+            Automated Emergency Alerts &amp; Notification Center
           </h1>
           <p className="text-xs text-slate-500 dark:text-slate-400">
-            Deduplicated real-time alerts for critical incidents, risk threshold crossings, and stock shortages
+            Cooldown-deduplicated Phase 3 intelligence alerts (TRIGGERED → ACTIVE → ACKNOWLEDGED → RESOLVED) &amp; system notifications
           </p>
         </div>
         <button
@@ -57,28 +125,158 @@ export const NotificationsView: React.FC<{
           className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:border-cyan-500"
         >
           <CheckCheck className="w-4 h-4 text-cyan-500" />
-          Mark All Read
+          Mark All Notifications Read
         </button>
       </div>
 
-      <div className="flex gap-2 text-xs">
-        {['all', 'critical', 'high', 'warning', 'info'].map((s) => (
-          <button
-            key={s}
-            type="button"
-            onClick={() => setSevFilter(s)}
-            className={`px-3 py-1.5 rounded-lg border capitalize font-medium ${
-              sevFilter === s
-                ? 'border-cyan-500 bg-cyan-500/10 text-cyan-700 dark:text-cyan-300'
-                : 'border-slate-200 dark:border-slate-800 text-slate-500'
-            }`}
-          >
-            {s}
-          </button>
-        ))}
+      {feedback && (
+        <div
+          className={`px-4 py-2.5 rounded-lg border text-xs ${
+            feedback.type === 'ok'
+              ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+              : 'border-red-500/40 bg-red-500/10 text-red-700 dark:text-red-300'
+          }`}
+        >
+          {feedback.text}
+        </div>
+      )}
+
+      {/* Filter Controls */}
+      <div className="flex flex-wrap items-center justify-between gap-3 text-xs">
+        <div className="flex flex-wrap gap-1.5">
+          {['all', 'critical', 'high', 'warning', 'info'].map((s) => (
+            <button
+              key={s}
+              type="button"
+              onClick={() => setSevFilter(s)}
+              className={`px-3 py-1.5 rounded-lg border capitalize font-medium ${
+                sevFilter === s
+                  ? 'border-cyan-500 bg-cyan-500/10 text-cyan-700 dark:text-cyan-300'
+                  : 'border-slate-200 dark:border-slate-800 text-slate-500'
+              }`}
+            >
+              {s}
+            </button>
+          ))}
+        </div>
+        <div className="flex flex-wrap gap-1.5">
+          {['all', 'ACTIVE', 'ACKNOWLEDGED', 'RESOLVED'].map((st) => (
+            <button
+              key={st}
+              type="button"
+              onClick={() => setAlertStatusFilter(st)}
+              className={`px-2.5 py-1.5 rounded-lg border font-mono text-[11px] ${
+                alertStatusFilter === st
+                  ? 'border-amber-500 bg-amber-500/10 text-amber-700 dark:text-amber-300'
+                  : 'border-slate-200 dark:border-slate-800 text-slate-500'
+              }`}
+            >
+              {st === 'all' ? 'All Alert States' : st}
+            </button>
+          ))}
+        </div>
       </div>
 
+      {/* Phase 3 Automated Intelligence Alerts */}
       <div className="space-y-2.5">
+        <div className="flex items-center justify-between">
+          <h2 className="text-sm font-semibold text-slate-900 dark:text-white flex items-center gap-2">
+            <AlertTriangle className="w-4 h-4 text-red-500" />
+            Automated Intelligence Alerts ({activeAlertsCount} Active / {alerts.length} Total)
+          </h2>
+        </div>
+
+        {filteredAlerts.map((a) => (
+          <div
+            key={a.id}
+            className={`rounded-xl border p-4 flex flex-col md:flex-row md:items-center justify-between gap-3 ${
+              a.status === 'RESOLVED'
+                ? 'border-slate-200 dark:border-slate-800 bg-white/50 dark:bg-slate-900/40 opacity-75'
+                : a.severity === 'critical'
+                ? 'border-red-500/50 bg-red-500/5 dark:bg-red-950/20'
+                : 'border-amber-500/40 bg-white dark:bg-slate-900'
+            }`}
+          >
+            <div className="space-y-1">
+              <div className="flex flex-wrap items-center gap-2 text-xs">
+                <span
+                  className={`font-mono uppercase font-semibold px-1.5 py-0.5 rounded text-[10px] ${
+                    a.severity === 'critical'
+                      ? 'bg-red-600 text-white'
+                      : a.severity === 'high'
+                      ? 'bg-orange-500 text-white'
+                      : 'bg-amber-500/20 text-amber-700 dark:text-amber-300'
+                  }`}
+                >
+                  {a.severity}
+                </span>
+                <span className="font-mono text-[10px] px-1.5 py-0.5 rounded border border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-300">
+                  {a.status}
+                </span>
+                <span className="font-semibold text-slate-900 dark:text-white">{a.title}</span>
+              </div>
+              <p className="text-xs text-slate-700 dark:text-slate-300">{a.message}</p>
+              <div className="flex flex-wrap items-center gap-3 text-[11px] font-mono text-slate-500 tabular-nums">
+                <span>Trigger: {a.triggerFactor}</span>
+                {a.previousValue !== undefined && a.currentValue !== undefined && (
+                  <span>
+                    Change: {String(a.previousValue ?? 'N/A')} → {String(a.currentValue)}
+                  </span>
+                )}
+                <span>Source: {a.source}</span>
+                <span>Cooldown: {a.cooldownMinutes}m</span>
+                <span>{new Date(a.createdAt).toLocaleString()}</span>
+              </div>
+              {a.acknowledgedBy && (
+                <div className="text-[11px] text-emerald-600 dark:text-emerald-400">
+                  Acknowledged by {a.acknowledgedBy} at {a.acknowledgedAt ? new Date(a.acknowledgedAt).toLocaleTimeString() : ''}
+                </div>
+              )}
+              {a.resolvedBy && (
+                <div className="text-[11px] text-slate-500">
+                  Resolved by {a.resolvedBy} {a.resolutionNote ? `— ${a.resolutionNote}` : ''}
+                </div>
+              )}
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              {a.status !== 'ACKNOWLEDGED' && a.status !== 'RESOLVED' && (
+                <button
+                  type="button"
+                  disabled={busyAlertId === a.id}
+                  onClick={() => acknowledgeAlert(a.id)}
+                  className="px-3 py-1.5 rounded-lg border border-cyan-500/60 bg-cyan-500/10 text-cyan-700 dark:text-cyan-300 text-xs font-medium hover:bg-cyan-500/20"
+                >
+                  Acknowledge
+                </button>
+              )}
+              {a.status !== 'RESOLVED' && (
+                <button
+                  type="button"
+                  disabled={busyAlertId === a.id}
+                  onClick={() => resolveAlert(a.id)}
+                  className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium"
+                >
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                  Resolve
+                </button>
+              )}
+            </div>
+          </div>
+        ))}
+
+        {filteredAlerts.length === 0 && (
+          <div className="rounded-xl border border-slate-200 dark:border-slate-800 p-6 text-center text-xs text-slate-500">
+            No automated intelligence alerts match this filter in {mode.toUpperCase()} mode.
+          </div>
+        )}
+      </div>
+
+      {/* System Notifications Feed */}
+      <div className="space-y-2.5">
+        <h2 className="text-sm font-semibold text-slate-900 dark:text-white flex items-center gap-2">
+          <Bell className="w-4 h-4 text-cyan-500" />
+          System Activity Notifications ({list.length})
+        </h2>
         {list.map((n) => (
           <div
             key={n.id}
@@ -109,13 +307,13 @@ export const NotificationsView: React.FC<{
                 onClick={() => markRead(n.id)}
                 className="px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 shrink-0"
               >
-                Acknowledge
+                Mark Read
               </button>
             )}
           </div>
         ))}
         {list.length === 0 && (
-          <div className="rounded-xl border border-slate-200 dark:border-slate-800 p-10 text-center text-sm text-slate-500">
+          <div className="rounded-xl border border-slate-200 dark:border-slate-800 p-8 text-center text-xs text-slate-500">
             No notifications matching this filter.
           </div>
         )}
@@ -171,11 +369,14 @@ export const AdminOrgSettingsView: React.FC<AdminOrgSettingsViewProps> = ({
       apiRequest('/health'),
       apiRequest('/health/database'),
       apiRequest('/health/realtime'),
+      apiRequest('/health/weather'),
+      apiRequest('/health/ai'),
+      apiRequest('/health/workers'),
     ])
-      .then(([o, a, h, db, rt]) => {
+      .then(([o, a, h, db, rt, weather, ai, workers]) => {
         setOrgs(o.organizations);
         setAuditLogs(a.logs);
-        setHealthSummary({ h, db, rt });
+        setHealthSummary({ h, db, rt, weather, ai, workers });
       })
       .catch(() => {});
   }, [mode, initialSection]);
@@ -320,23 +521,51 @@ export const AdminOrgSettingsView: React.FC<AdminOrgSettingsViewProps> = ({
         <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/80 p-5 space-y-3">
           <h2 className="text-sm font-semibold text-slate-900 dark:text-white flex items-center gap-2">
             <Activity className="w-4 h-4 text-emerald-500" />
-            Live Health &amp; Observability Probes
+            Live Health &amp; Phase 3 Intelligence Probes
           </h2>
           {healthSummary && (
-            <div className="grid grid-cols-3 gap-2 text-xs tabular-nums">
-              <div className="p-2.5 rounded-lg bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800">
-                <div className="text-slate-500">Uptime</div>
-                <div className="font-mono font-semibold text-slate-900 dark:text-white">{healthSummary.h.uptimeSec}s</div>
+            <>
+              <div className="grid grid-cols-3 gap-2 text-xs tabular-nums">
+                <div className="p-2.5 rounded-lg bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800">
+                  <div className="text-slate-500">Uptime</div>
+                  <div className="font-mono font-semibold text-slate-900 dark:text-white">{healthSummary.h.uptimeSec}s</div>
+                </div>
+                <div className="p-2.5 rounded-lg bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800">
+                  <div className="text-slate-500">WS Clients</div>
+                  <div className="font-mono font-semibold text-emerald-500">{healthSummary.rt.connectedClients}</div>
+                </div>
+                <div className="p-2.5 rounded-lg bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800">
+                  <div className="text-slate-500">Auto-Reassessments</div>
+                  <div className="font-mono font-semibold text-cyan-500">
+                    {healthSummary.workers?.reassessmentCoordinator?.totalCompleted ?? 0}
+                  </div>
+                </div>
               </div>
-              <div className="p-2.5 rounded-lg bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800">
-                <div className="text-slate-500">WS Clients</div>
-                <div className="font-mono font-semibold text-emerald-500">{healthSummary.rt.connectedClients}</div>
+              <div className="grid sm:grid-cols-2 gap-2 text-xs">
+                <div className="p-2.5 rounded-lg bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 space-y-0.5">
+                  <div className="flex items-center gap-1.5 font-medium text-slate-800 dark:text-slate-200">
+                    <CloudRain className="w-3.5 h-3.5 text-cyan-500" />
+                    Weather Provider (/health/weather)
+                  </div>
+                  <div className="font-mono text-[11px] text-slate-500">
+                    {healthSummary.weather?.provider} ·{' '}
+                    <span className="uppercase text-emerald-500">{healthSummary.weather?.status}</span> · Cache:{' '}
+                    {healthSummary.weather?.cacheEntries ?? 0}
+                  </div>
+                </div>
+                <div className="p-2.5 rounded-lg bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 space-y-0.5">
+                  <div className="flex items-center gap-1.5 font-medium text-slate-800 dark:text-slate-200">
+                    <Cpu className="w-3.5 h-3.5 text-violet-500" />
+                    AI Risk Agent (/health/ai)
+                  </div>
+                  <div className="font-mono text-[11px] text-slate-500">
+                    {healthSummary.ai?.defaultRiskModel} ·{' '}
+                    <span className="uppercase text-emerald-500">{healthSummary.ai?.status}</span> · Briefings:{' '}
+                    {healthSummary.ai?.totalBriefingsGenerated ?? 0}
+                  </div>
+                </div>
               </div>
-              <div className="p-2.5 rounded-lg bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800">
-                <div className="text-slate-500">Events Out</div>
-                <div className="font-mono font-semibold text-cyan-500">{healthSummary.rt.publishedEvents}</div>
-              </div>
-            </div>
+            </>
           )}
           <div className="space-y-1.5 text-xs">
             {integrations.map((int) => (
@@ -363,7 +592,10 @@ export const AdminOrgSettingsView: React.FC<AdminOrgSettingsViewProps> = ({
               <div>
                 <span className="font-mono text-cyan-600 dark:text-cyan-400">{log.action}</span> ·{' '}
                 <span className="text-slate-800 dark:text-slate-200">{log.summary}</span>
-                <span className="text-slate-500"> — {log.actor} ({log.role})</span>
+                <span className="text-slate-500">
+                  {' '}
+                  — {log.actor} ({log.role})
+                </span>
               </div>
               <span className="font-mono text-[11px] text-slate-500 tabular-nums shrink-0">
                 {new Date(log.timestamp).toLocaleString()}
