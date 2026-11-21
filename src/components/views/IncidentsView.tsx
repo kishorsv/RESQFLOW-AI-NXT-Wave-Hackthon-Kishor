@@ -22,6 +22,7 @@ import {
 } from 'lucide-react';
 import { apiRequest } from '../../lib/api';
 import type {
+  AICoordinationSession,
   AIRiskBriefing,
   AlertRecord,
   DataMode,
@@ -39,6 +40,7 @@ interface IncidentsViewProps {
   mode: DataMode;
   incidents: Incident[];
   onRefresh: () => void;
+  onOpenAICommand?: (sessionId?: string) => void;
 }
 
 interface IncidentDetailBundle {
@@ -68,7 +70,7 @@ const INCIDENT_TYPES: IncidentType[] = [
   'other',
 ];
 
-export const IncidentsView: React.FC<IncidentsViewProps> = ({ mode, incidents, onRefresh }) => {
+export const IncidentsView: React.FC<IncidentsViewProps> = ({ mode, incidents, onRefresh, onOpenAICommand }) => {
   const [search, setSearch] = useState('');
   const [sevFilter, setSevFilter] = useState<string>('all');
   const [typeFilter, setTypeFilter] = useState<string>('all');
@@ -85,6 +87,8 @@ export const IncidentsView: React.FC<IncidentsViewProps> = ({ mode, incidents, o
 
   const [busyId, setBusyId] = useState<string | null>(null);
   const [aiBusy, setAiBusy] = useState(false);
+  const [coordBusy, setCoordBusy] = useState(false);
+  const [coordSessions, setCoordSessions] = useState<AICoordinationSession[]>([]);
   const [weatherBusy, setWeatherBusy] = useState(false);
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
@@ -148,20 +152,56 @@ export const IncidentsView: React.FC<IncidentsViewProps> = ({ mode, incidents, o
   const fetchDetail = useCallback(async (id: string) => {
     setLoadingDetail(true);
     try {
-      const bundle = await apiRequest<IncidentDetailBundle>(`/incidents/${id}`);
+      const [bundle, sesRes] = await Promise.all([
+        apiRequest<IncidentDetailBundle>(`/incidents/${id}`),
+        apiRequest<{ sessions: AICoordinationSession[] }>(`/ai/coordination/sessions?mode=${mode}&incidentId=${id}`),
+      ]);
       setDetail(bundle);
+      setCoordSessions(sesRes.sessions || []);
     } catch {
       setDetail(null);
+      setCoordSessions([]);
     } finally {
       setLoadingDetail(false);
     }
-  }, []);
+  }, [mode]);
+
+  const startIncidentCoordination = async () => {
+    if (!selected) return;
+    setCoordBusy(true);
+    setFeedback(null);
+    try {
+      const out = await apiRequest<{ session: AICoordinationSession }>('/ai/coordination/start', {
+        method: 'POST',
+        body: {
+          incidentId: selected.id,
+          mode,
+          triggerSource: 'incident_panel',
+          waitForCompletion: true,
+        },
+      });
+      setFeedback({
+        type: 'ok',
+        text: `Multi-agent coordination session ${out.session.session_id} completed (${out.session.safety_status || out.session.status}).`,
+      });
+      await fetchDetail(selected.id);
+      onRefresh();
+    } catch (err) {
+      setFeedback({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Failed to start AI coordination',
+      });
+    } finally {
+      setCoordBusy(false);
+    }
+  };
 
   useEffect(() => {
     if (selected?.id) {
       fetchDetail(selected.id);
     } else {
       setDetail(null);
+      setCoordSessions([]);
     }
   }, [selected?.id, selected?.updatedAt, fetchDetail]);
 
@@ -1094,6 +1134,71 @@ export const IncidentsView: React.FC<IncidentsViewProps> = ({ mode, incidents, o
                     </div>
                   ))}
                 </div>
+              </div>
+
+              {/* Phase 6: Incident AI Multi-Agent Coordination Panel */}
+              <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 p-3.5 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-slate-700 dark:text-slate-200">
+                    <Bot className="w-3.5 h-3.5 text-cyan-500" />
+                    Multi-Agent AI Coordination ({coordSessions.length} Session{coordSessions.length === 1 ? '' : 's'})
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={coordBusy}
+                      onClick={startIncidentCoordination}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white text-xs font-medium disabled:opacity-60 whitespace-nowrap"
+                    >
+                      <RefreshCw className={`w-3 h-3 ${coordBusy ? 'animate-spin' : ''}`} />
+                      {coordBusy ? 'Coordinating 8 Agents...' : coordSessions.length > 0 ? 'Reassess Incident' : 'Start AI Coordination'}
+                    </button>
+                    {onOpenAICommand && (
+                      <button
+                        type="button"
+                        onClick={() => onOpenAICommand(coordSessions[0]?.session_id)}
+                        className="px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-300 hover:bg-white dark:hover:bg-slate-900 whitespace-nowrap"
+                      >
+                        Open Command Center
+                      </button>
+                    )}
+                  </div>
+                </div>
+                {coordSessions.length === 0 ? (
+                  <div className="text-xs text-slate-500">
+                    No multi-agent coordination session run for this incident yet. Launch coordination to synthesize risk, weather, warehouse stock, routes, human impact, and deterministic safety verification.
+                  </div>
+                ) : (
+                  <div className="space-y-1.5">
+                    {coordSessions.slice(0, 3).map((s) => (
+                      <div
+                        key={s.session_id}
+                        className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-xs"
+                      >
+                        <div>
+                          <span className="font-mono font-semibold text-slate-900 dark:text-white">{s.session_id}</span>
+                          <span className="text-slate-500 ml-2 font-mono text-[11px]">
+                            {s.status} · Safety: {s.safety_status || 'PENDING'} · {s.evidence_count} evidence · {s.conflict_count} conflict(s)
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <span className="font-mono text-[11px] text-slate-500 tabular-nums">
+                            {new Date(s.created_at).toLocaleTimeString()}
+                          </span>
+                          {onOpenAICommand && (
+                            <button
+                              type="button"
+                              onClick={() => onOpenAICommand(s.session_id)}
+                              className="text-[11px] font-medium text-cyan-600 dark:text-cyan-400 hover:underline"
+                            >
+                              Inspect Plan
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
 
               {/* Immutable History Timeline */}

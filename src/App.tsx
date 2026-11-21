@@ -55,6 +55,7 @@ import type {
   Vehicle,
   Warehouse,
 } from './shared/types';
+import { AICommandCenterView } from './components/views/AICommandCenterView';
 import { AIIntelligenceView } from './components/views/AIIntelligenceView';
 import { AgentCenterView } from './components/views/AgentCenterView';
 import { AllocationView } from './components/views/AllocationView';
@@ -90,6 +91,7 @@ const NAV_ITEMS: NavItem[] = [
   { id: 'routes', label: 'Route Optimization', group: 'Logistics', icon: RouteIcon },
   { id: 'vehicles', label: 'Fleet Vehicles', group: 'Logistics', icon: Truck },
   { id: 'dispatches', label: 'Active Dispatches', group: 'Logistics', icon: Activity },
+  { id: 'ai-command', label: 'AI Command Center', group: 'Intelligence', icon: Shield },
   { id: 'ai-copilot', label: 'AI Copilot & Voice', group: 'Intelligence', icon: Bot },
   { id: 'agents', label: 'Agent & Media Studio', group: 'Intelligence', icon: Cpu },
   { id: 'workspace', label: 'Google Workspace Hub', group: 'Collaboration', icon: FolderKanban },
@@ -102,6 +104,7 @@ const NAV_ITEMS: NavItem[] = [
 
 export default function App() {
   const [activeView, setActiveView] = useState<string>('overview');
+  const [selectedAISessionId, setSelectedAISessionId] = useState<string | null>(null);
   const [mode, setMode] = useState<DataMode>('demo');
   const [theme, setTheme] = useState<'dark' | 'light'>('dark');
   const [role, setRole] = useState<UserRole>('emergency_commander');
@@ -595,7 +598,15 @@ export default function App() {
               />
             )}
             {activeView === 'incidents' && (
-              <IncidentsView mode={mode} incidents={incidents} onRefresh={fetchAllData} />
+              <IncidentsView
+                mode={mode}
+                incidents={incidents}
+                onRefresh={fetchAllData}
+                onOpenAICommand={(sessionId) => {
+                  setSelectedAISessionId(sessionId || null);
+                  setActiveView('ai-command');
+                }}
+              />
             )}
             {activeView === 'risk' && (
               <RiskIntelligenceView mode={mode} incidents={incidents} onRefresh={fetchAllData} />
@@ -643,6 +654,14 @@ export default function App() {
                 allocations={allocations}
                 vehicles={vehicles}
                 dispatches={dispatches}
+                onRefresh={fetchAllData}
+              />
+            )}
+            {activeView === 'ai-command' && (
+              <AICommandCenterView
+                mode={mode}
+                incidents={incidents}
+                initialSessionId={selectedAISessionId}
                 onRefresh={fetchAllData}
               />
             )}

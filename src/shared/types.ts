@@ -1215,3 +1215,632 @@ export interface IntegrationHealth {
   freshnessLimitSeconds: number;
   notes: string;
 }
+
+// ============================================================================
+// PHASE 6 — AUTONOMOUS EMERGENCY COORDINATION & MULTI-AGENT INTELLIGENCE
+// ============================================================================
+
+export type CoordinationAgentId =
+  | 'agent-emergency-intel'
+  | 'agent-environmental-intel'
+  | 'agent-resource-intel'
+  | 'agent-logistics-intel'
+  | 'agent-human-impact'
+  | 'agent-response-planner'
+  | 'agent-response-monitor'
+  | 'agent-safety-verifier';
+
+export type AIAgentRuntimeStatus =
+  | 'IDLE'
+  | 'RUNNING'
+  | 'COMPLETED'
+  | 'FAILED'
+  | 'TIMED_OUT'
+  | 'CANCELLED'
+  | 'DEGRADED';
+
+export type ClaimClassification =
+  | 'VERIFIED FACT'
+  | 'CALCULATED RESULT'
+  | 'AI INTERPRETATION'
+  | 'ASSUMPTION'
+  | 'UNKNOWN';
+
+export type SafetyValidationStatus =
+  | 'VALID'
+  | 'VALID_WITH_WARNINGS'
+  | 'INCOMPLETE'
+  | 'REJECTED';
+
+export type CoordinationSessionStatus =
+  | 'PENDING'
+  | 'RUNNING'
+  | 'COMPLETED'
+  | 'PARTIAL'
+  | 'FAILED'
+  | 'CANCELLED';
+
+export type AgentTaskStatus =
+  | 'QUEUED'
+  | 'RUNNING'
+  | 'COMPLETED'
+  | 'FAILED'
+  | 'TIMED_OUT'
+  | 'CANCELLED'
+  | 'SKIPPED';
+
+export interface AIAgentDefinition {
+  agent_id: CoordinationAgentId;
+  name: string;
+  role: string;
+  description: string;
+  version: string;
+  phase: 'A_PARALLEL' | 'B_SEQUENTIAL' | 'C_SYNTHESIS' | 'D_MONITORING' | 'E_VERIFICATION';
+  allowed_tools: string[];
+  permissions: string[];
+  read_only: boolean;
+  can_execute_mutations: boolean;
+  model_config: {
+    provider: 'gemini' | 'openai' | 'deterministic';
+    primary_model: string;
+    fallback_model: string;
+    deterministic_core: boolean;
+  };
+  max_execution_time_ms: number;
+  max_tool_calls: number;
+  output_schema: string;
+  error_policy: 'fail_partial' | 'retry_then_degrade' | 'hard_block_on_reject';
+  runtime_status: AIAgentRuntimeStatus;
+  last_run_at: string | null;
+  last_duration_ms: number | null;
+  total_runs: number;
+  failed_runs: number;
+  active: boolean;
+  updated_at: string;
+}
+
+export interface AIAgentVersionRecord {
+  version_id: string;
+  agent_id: CoordinationAgentId;
+  version: string;
+  changelog: string;
+  allowed_tools: string[];
+  model_primary: string;
+  created_at: string;
+}
+
+export interface AIEvidenceRecord {
+  evidence_id: string;
+  session_id: string;
+  task_id: string;
+  agent_id: CoordinationAgentId;
+  org_id: string;
+  source_type:
+    | 'incident'
+    | 'incident_report'
+    | 'risk_assessment'
+    | 'weather'
+    | 'warehouse'
+    | 'inventory'
+    | 'reservation'
+    | 'incoming_supply'
+    | 'relief_request'
+    | 'allocation'
+    | 'vehicle'
+    | 'driver'
+    | 'route'
+    | 'route_hazard'
+    | 'dispatch'
+    | 'delivery'
+    | 'memory'
+    | 'ai_synthesis'
+    | 'safety_check';
+  source_id: string;
+  claim: string;
+  claim_classification: ClaimClassification;
+  observed_at: string | null;
+  retrieved_at: string;
+  source_status: 'LIVE' | 'FRESH' | 'STALE' | 'UNAVAILABLE' | 'UNVERIFIED' | 'SIMULATED';
+  data_snapshot?: Record<string, unknown>;
+  mode: DataMode;
+}
+
+export interface AIRecommendation {
+  recommendation_id: string;
+  session_id: string;
+  task_id: string;
+  agent_id: CoordinationAgentId;
+  org_id: string;
+  type:
+    | 'verification'
+    | 'resource_allocation'
+    | 'stock_reservation'
+    | 'dispatch_plan'
+    | 'route_reassignment'
+    | 'warehouse_rebalance'
+    | 'humanitarian_priority'
+    | 'monitoring_alert'
+    | 'replenishment'
+    | 'safety_caution';
+  priority: 'critical' | 'high' | 'medium' | 'low';
+  title: string;
+  description: string;
+  action_type:
+    | 'CREATE_ALLOCATION'
+    | 'CREATE_PENDING_DISPATCH'
+    | 'RESERVE_STOCK'
+    | 'ESCALATE_INCIDENT'
+    | 'REASSESS_RISK'
+    | 'FIELD_VERIFICATION'
+    | 'REASSIGN_ROUTE'
+    | 'REQUEST_REPLENISHMENT'
+    | 'ADVISORY_ONLY';
+  proposed_parameters: Record<string, unknown>;
+  reasoning: string;
+  evidence_ids: string[];
+  constraints: string[];
+  risk: string;
+  requires_human_approval: true;
+  created_at: string;
+  mode: DataMode;
+}
+
+export interface AIAgentResult {
+  result_id: string;
+  agent_id: CoordinationAgentId;
+  agent_version: string;
+  session_id: string;
+  task_id: string;
+  org_id: string;
+  status: 'COMPLETED' | 'DEGRADED' | 'FAILED' | 'TIMED_OUT' | 'CANCELLED';
+  summary: string;
+  findings: {
+    title: string;
+    detail: string;
+    classification: ClaimClassification;
+    severity: 'critical' | 'high' | 'medium' | 'low' | 'info';
+    evidence_ids: string[];
+  }[];
+  recommendations: AIRecommendation[];
+  evidence: AIEvidenceRecord[];
+  missing_information: string[];
+  warnings: string[];
+  confidence: number | null;
+  data_freshness: 'FRESH' | 'PARTIAL' | 'STALE' | 'UNAVAILABLE';
+  tool_calls_used: number;
+  tools_invoked: string[];
+  ai_provider_used: string | null;
+  ai_model_used: string | null;
+  ai_synthesis_status: 'LIVE_AI' | 'DETERMINISTIC_ONLY' | 'AI_UNAVAILABLE';
+  tokens_estimated: number;
+  created_at: string;
+  execution_time_ms: number;
+  mode: DataMode;
+}
+
+export interface AIAgentTask {
+  task_id: string;
+  session_id: string;
+  agent_id: CoordinationAgentId;
+  agent_name: string;
+  agent_version: string;
+  org_id: string;
+  phase: AIAgentDefinition['phase'];
+  depends_on_agents: CoordinationAgentId[];
+  status: AgentTaskStatus;
+  attempt: number;
+  max_attempts: number;
+  tool_calls_used: number;
+  max_tool_calls: number;
+  started_at: string | null;
+  completed_at: string | null;
+  execution_time_ms: number | null;
+  result_id: string | null;
+  error_message: string | null;
+  mode: DataMode;
+}
+
+export interface AICoordinationEvent {
+  event_id: string;
+  session_id: string;
+  org_id: string;
+  event_type: string;
+  agent_id?: CoordinationAgentId | 'orchestrator' | 'human';
+  task_id?: string;
+  summary: string;
+  details?: Record<string, unknown>;
+  created_at: string;
+  mode: DataMode;
+}
+
+export interface AIConflictRecord {
+  conflict_id: string;
+  session_id: string;
+  plan_id: string | null;
+  org_id: string;
+  incident_id: string | null;
+  conflict_type:
+    | 'WAREHOUSE_SHORTAGE_VS_PREFERENCE'
+    | 'ROUTE_HAZARD_VS_PRIORITY'
+    | 'WEATHER_RISK_VS_DISPATCH'
+    | 'COMPETING_INCIDENT_DEMAND'
+    | 'UNAVAILABLE_RESOURCE_PROPOSED'
+    | 'UNVERIFIED_SOURCE_CONFLICT';
+  severity: 'critical' | 'high' | 'medium';
+  involved_agents: CoordinationAgentId[];
+  title: string;
+  description: string;
+  conflicting_claims: { agent_id: CoordinationAgentId; claim: string; evidence_ids: string[] }[];
+  revalidated_fact: string;
+  resolution_status: 'OPEN' | 'RESOLVED_DETERMINISTIC' | 'ESCALATED_HUMAN' | 'RESOLVED_HUMAN';
+  resolution_strategy: string;
+  resolved_by: string | null;
+  resolved_at: string | null;
+  resolution_note: string | null;
+  created_at: string;
+  mode: DataMode;
+}
+
+export interface AISafetyValidationReport {
+  validation_id: string;
+  session_id: string;
+  plan_id: string;
+  status: SafetyValidationStatus;
+  checked_at: string;
+  checks: {
+    check_name: string;
+    category: 'incident' | 'risk' | 'inventory' | 'warehouse' | 'fleet' | 'route' | 'evidence' | 'rbac' | 'safety';
+    passed: boolean;
+    severity: 'blocking' | 'warning' | 'info';
+    detail: string;
+  }[];
+  blocking_issues: string[];
+  warnings: string[];
+  missing_evidence: string[];
+  verified_evidence_count: number;
+  unverified_claim_count: number;
+  rbac_verified: boolean;
+  stale_data_detected: boolean;
+}
+
+export interface AIPlanAction {
+  action_id: string;
+  plan_id: string;
+  session_id: string;
+  org_id: string;
+  recommendation_id: string | null;
+  title: string;
+  description: string;
+  action_type: AIRecommendation['action_type'];
+  priority: 'critical' | 'high' | 'medium' | 'low';
+  proposed_parameters: Record<string, unknown>;
+  modified_parameters: Record<string, unknown> | null;
+  evidence_ids: string[];
+  constraints: string[];
+  risk: string;
+  status:
+    | 'PROPOSED'
+    | 'APPROVED'
+    | 'MODIFIED'
+    | 'REJECTED'
+    | 'DEFERRED'
+    | 'EXECUTED'
+    | 'EXECUTION_BLOCKED'
+    | 'INVALIDATED';
+  requires_human_approval: true;
+  executed_at: string | null;
+  executed_by: string | null;
+  execution_result: Record<string, unknown> | null;
+  execution_error: string | null;
+  mode: DataMode;
+}
+
+export interface AIResponsePlan {
+  plan_id: string;
+  session_id: string;
+  incident_id: string | null;
+  org_id: string;
+  version: number;
+  title: string;
+  incident_summary: string;
+  risk_summary: string;
+  human_impact_summary: string;
+  resource_strategy: string;
+  logistics_and_route_plan: string;
+  alternative_options: { title: string; summary: string; tradeoffs: string }[];
+  unresolved_conflicts: string[];
+  missing_information: string[];
+  verification_needed: string[];
+  evidence_ids: string[];
+  safety_validation: AISafetyValidationReport;
+  status:
+    | 'DRAFT'
+    | 'PENDING_APPROVAL'
+    | 'APPROVED'
+    | 'PARTIALLY_APPROVED'
+    | 'MODIFIED'
+    | 'REJECTED'
+    | 'DEFERRED'
+    | 'EXECUTED'
+    | 'INVALIDATED'
+    | 'EXPIRED';
+  expires_at: string;
+  approved_by: string | null;
+  approved_at: string | null;
+  rejection_reason: string | null;
+  modification_notes: string | null;
+  ai_synthesis_note: string | null;
+  requires_human_approval: true;
+  created_at: string;
+  updated_at: string;
+  mode: DataMode;
+}
+
+export interface AIApprovalRequest {
+  approval_id: string;
+  plan_id: string;
+  session_id: string;
+  incident_id: string | null;
+  org_id: string;
+  title: string;
+  impact_level: 'CRITICAL' | 'HIGH' | 'MEDIUM';
+  requested_by: string;
+  status: 'PENDING' | 'APPROVED' | 'REJECTED' | 'MODIFIED' | 'DEFERRED' | 'EXPIRED' | 'EXECUTED' | 'INVALIDATED';
+  action_ids: string[];
+  safety_status: SafetyValidationStatus;
+  expires_at: string;
+  decided_by: string | null;
+  decided_at: string | null;
+  decision_note: string | null;
+  created_at: string;
+  updated_at: string;
+  mode: DataMode;
+}
+
+export interface AIApprovalEvent {
+  event_id: string;
+  approval_id: string;
+  plan_id: string;
+  org_id: string;
+  decision:
+    | 'CREATED'
+    | 'APPROVED'
+    | 'REJECTED'
+    | 'MODIFIED'
+    | 'DEFERRED'
+    | 'ESCALATED'
+    | 'REANALYSIS_REQUESTED'
+    | 'EXECUTED'
+    | 'EXECUTION_BLOCKED'
+    | 'INVALIDATED';
+  actor_id: string;
+  actor_name: string;
+  actor_role: UserRole;
+  note: string;
+  revalidation_passed?: boolean;
+  created_at: string;
+  mode: DataMode;
+}
+
+export interface AICoordinationSession {
+  session_id: string;
+  org_id: string;
+  incident_id: string | null;
+  incident_title: string | null;
+  trigger_source: 'manual_operator' | 'incident_panel' | 'proactive_trigger' | 'reanalysis' | 'api';
+  objective: string;
+  status: CoordinationSessionStatus;
+  initiated_by: string;
+  initiated_role: UserRole;
+  agent_ids: CoordinationAgentId[];
+  plan_id: string | null;
+  approval_id: string | null;
+  safety_status: SafetyValidationStatus | null;
+  conflict_count: number;
+  evidence_count: number;
+  limits: {
+    max_agents: number;
+    max_parallel: number;
+    max_tool_calls_per_agent: number;
+    timeout_ms: number;
+    token_budget: number;
+  };
+  metrics: {
+    started_at: string;
+    completed_at: string | null;
+    total_execution_ms: number | null;
+    completed_agents: number;
+    failed_agents: number;
+    total_tool_calls: number;
+    tokens_estimated: number;
+    provider_used: string | null;
+    ai_available: boolean;
+  };
+  cancel_requested: boolean;
+  error_message: string | null;
+  mode: DataMode;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AISessionMemory {
+  memory_id: string;
+  session_id: string;
+  incident_id: string | null;
+  org_id: string;
+  memory_type: 'session_context' | 'verified_incident_history' | 'human_decision' | 'ai_conclusion';
+  classification: ClaimClassification;
+  title: string;
+  content: string;
+  structured_data?: Record<string, unknown>;
+  source_refs: string[];
+  version: number;
+  compressed: boolean;
+  expires_at: string | null;
+  created_by: string;
+  created_at: string;
+  updated_at: string;
+  mode: DataMode;
+}
+
+export type AISimulationType =
+  | 'flood_escalation'
+  | 'rainfall_increase'
+  | 'warehouse_closure'
+  | 'resource_shortage'
+  | 'vehicle_breakdown'
+  | 'route_disruption'
+  | 'new_emergency_request'
+  | 'population_increase'
+  | 'delivery_delay'
+  | 'power_outage'
+  | 'multi_incident';
+
+export interface AISimulationSession {
+  simulation_id: string;
+  org_id: string;
+  incident_id: string | null;
+  title: string;
+  scenario_type: AISimulationType;
+  label: 'SIMULATION — NOT A LIVE EMERGENCY';
+  parameters: Record<string, unknown>;
+  status: 'CREATED' | 'RUNNING' | 'COMPLETED' | 'FAILED';
+  created_by: string;
+  created_at: string;
+  completed_at: string | null;
+  result_id: string | null;
+  mutated_live_data: false;
+  mode: DataMode;
+}
+
+export interface AISimulationResult {
+  result_id: string;
+  simulation_id: string;
+  org_id: string;
+  label: 'SIMULATION — NOT A LIVE EMERGENCY';
+  scenario_type: AISimulationType;
+  baseline_metrics: {
+    incident_risk_score: number | null;
+    total_demand_units: number;
+    total_available_stock: number;
+    shortage_units: number;
+    fulfillment_pct: number;
+    operational_warehouses: number;
+    available_vehicles: number;
+    estimated_delivery_min: number | null;
+  };
+  projected_metrics: {
+    incident_risk_score: number | null;
+    total_demand_units: number;
+    total_available_stock: number;
+    shortage_units: number;
+    fulfillment_pct: number;
+    operational_warehouses: number;
+    available_vehicles: number;
+    estimated_delivery_min: number | null;
+  };
+  deltas: {
+    risk_score_delta: number;
+    shortage_delta: number;
+    fulfillment_pct_delta: number;
+    delivery_delay_min_delta: number;
+  };
+  risk_escalation_notes: string[];
+  supply_impact_notes: string[];
+  route_and_fleet_notes: string[];
+  recommended_contingencies: string[];
+  evidence_basis: string[];
+  mutated_live_data: false;
+  created_at: string;
+  mode: DataMode;
+}
+
+export interface AITriggerEvent {
+  trigger_id: string;
+  org_id: string;
+  trigger_type:
+    | 'INCIDENT_RISK_THRESHOLD_CROSSED'
+    | 'CRITICAL_INCIDENT_VERIFIED'
+    | 'SEVERE_WEATHER_CHANGE'
+    | 'WAREHOUSE_UNAVAILABLE'
+    | 'CRITICAL_STOCK_SHORTAGE'
+    | 'DISPATCH_DELAYED'
+    | 'ROUTE_HAZARD_VERIFIED'
+    | 'PARTIAL_DELIVERY_UNMET_NEED'
+    | 'HIGH_PRIORITY_REQUEST_CREATED'
+    | 'VEHICLE_UNAVAILABLE';
+  dedup_key: string;
+  entity_type: string;
+  entity_id: string;
+  incident_id: string | null;
+  severity: 'critical' | 'high' | 'medium';
+  title: string;
+  reason: string;
+  recommended_action: string;
+  status: 'ACTIVE' | 'ACKNOWLEDGED' | 'SESSION_STARTED' | 'DISMISSED';
+  linked_session_id: string | null;
+  acknowledged_by: string | null;
+  acknowledged_at: string | null;
+  cooldown_minutes: number;
+  created_at: string;
+  mode: DataMode;
+}
+
+export interface AIProviderStatus {
+  primary_provider: 'gemini' | 'openai' | 'none';
+  fallback_provider: 'gemini' | 'openai' | 'deterministic';
+  providers: {
+    id: 'gemini' | 'openai';
+    configured: boolean;
+    status: 'healthy' | 'degraded' | 'unconfigured';
+    primary_model: string;
+    fallback_model: string;
+    last_success_at: string | null;
+    last_error: string | null;
+    total_calls: number;
+    failed_calls: number;
+    avg_latency_ms: number | null;
+  }[];
+  rate_limit_per_minute: number;
+  default_token_budget: number;
+}
+
+export interface AICoordinationAnalytics {
+  mode: DataMode;
+  total_sessions: number;
+  completed_sessions: number;
+  partial_sessions: number;
+  failed_sessions: number;
+  cancelled_sessions: number;
+  avg_session_duration_ms: number | null;
+  agent_metrics: {
+    agent_id: CoordinationAgentId;
+    name: string;
+    total_tasks: number;
+    completed_tasks: number;
+    failed_tasks: number;
+    success_rate_pct: number | null;
+    avg_execution_ms: number | null;
+  }[];
+  plans_total: number;
+  plans_approved: number;
+  plans_modified: number;
+  plans_rejected: number;
+  plans_executed: number;
+  approval_rate_pct: number | null;
+  modification_rate_pct: number | null;
+  rejection_rate_pct: number | null;
+  conflicts_total: number;
+  conflicts_resolved: number;
+  conflicts_open: number;
+  evidence_total: number;
+  evidence_by_classification: Record<ClaimClassification, number>;
+  safety_rejections: number;
+  safety_warnings: number;
+  triggers_total: number;
+  triggers_active: number;
+  simulations_total: number;
+  tokens_estimated_total: number;
+  provider_health: AIProviderStatus;
+}
+

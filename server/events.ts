@@ -5,8 +5,16 @@ import { store } from './store.ts';
 
 class RealtimeEventBus {
   private clients = new Set<WebSocket>();
+  private listeners = new Set<(event: SystemEvent) => void>();
   private publishedCount = 0;
   private failedDeliveries = 0;
+
+  public subscribe(listener: (event: SystemEvent) => void): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
 
   public attach(wss: WebSocketServer) {
     wss.on('connection', (ws, req) => {
@@ -93,6 +101,14 @@ class RealtimeEventBus {
       lastSuccessAt: event.timestamp,
       lastError: null,
     });
+
+    for (const listener of this.listeners) {
+      try {
+        listener(event);
+      } catch (err) {
+        console.error('EventBus subscriber error:', err);
+      }
+    }
 
     return event;
   }

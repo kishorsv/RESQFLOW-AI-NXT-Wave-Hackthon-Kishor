@@ -2,7 +2,24 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { v4 as uuidv4 } from 'uuid';
 import type {
+  AIAgentDefinition,
+  AIAgentResult,
+  AIAgentTask,
+  AIAgentVersionRecord,
+  AIApprovalEvent,
+  AIApprovalRequest,
+  AIConflictRecord,
+  AICoordinationEvent,
+  AICoordinationSession,
+  AIEvidenceRecord,
+  AIPlanAction,
+  AIRecommendation,
+  AIResponsePlan,
   AIRiskBriefing,
+  AISessionMemory,
+  AISimulationResult,
+  AISimulationSession,
+  AITriggerEvent,
   AlertRecord,
   Allocation,
   AppNotification,
@@ -103,6 +120,23 @@ export interface StoreState {
   logisticsAdvisories: LogisticsAIAdvisory[];
   notifications: AppNotification[];
   aiTasks: StructuredAIAgentOutput[];
+  aiAgents: AIAgentDefinition[];
+  aiAgentVersions: AIAgentVersionRecord[];
+  aiCoordinationSessions: AICoordinationSession[];
+  aiAgentTasks: AIAgentTask[];
+  aiAgentResults: AIAgentResult[];
+  aiCoordinationEvents: AICoordinationEvent[];
+  aiEvidenceRecords: AIEvidenceRecord[];
+  aiRecommendations: AIRecommendation[];
+  aiResponsePlans: AIResponsePlan[];
+  aiPlanActions: AIPlanAction[];
+  aiApprovalRequests: AIApprovalRequest[];
+  aiApprovalEvents: AIApprovalEvent[];
+  aiConflicts: AIConflictRecord[];
+  aiSessionMemory: AISessionMemory[];
+  aiSimulationSessions: AISimulationSession[];
+  aiSimulationResults: AISimulationResult[];
+  aiTriggerEvents: AITriggerEvent[];
   events: SystemEvent[];
   auditLogs: AuditLog[];
   integrations: IntegrationHealth[];
@@ -1484,6 +1518,23 @@ function createInitialState(): StoreState {
     logisticsAdvisories: [],
     notifications: [...demo.notifications],
     aiTasks: [],
+    aiAgents: [],
+    aiAgentVersions: [],
+    aiCoordinationSessions: [],
+    aiAgentTasks: [],
+    aiAgentResults: [],
+    aiCoordinationEvents: [],
+    aiEvidenceRecords: [],
+    aiRecommendations: [],
+    aiResponsePlans: [],
+    aiPlanActions: [],
+    aiApprovalRequests: [],
+    aiApprovalEvents: [],
+    aiConflicts: [],
+    aiSessionMemory: [],
+    aiSimulationSessions: [],
+    aiSimulationResults: [],
+    aiTriggerEvents: [],
     events: [],
     auditLogs: [
       {
@@ -1572,6 +1623,23 @@ class PersistentStore {
           if (!Array.isArray(parsed.logisticsAdvisories)) {
             parsed.logisticsAdvisories = [];
           }
+          if (!Array.isArray(parsed.aiAgents)) parsed.aiAgents = [];
+          if (!Array.isArray(parsed.aiAgentVersions)) parsed.aiAgentVersions = [];
+          if (!Array.isArray(parsed.aiCoordinationSessions)) parsed.aiCoordinationSessions = [];
+          if (!Array.isArray(parsed.aiAgentTasks)) parsed.aiAgentTasks = [];
+          if (!Array.isArray(parsed.aiAgentResults)) parsed.aiAgentResults = [];
+          if (!Array.isArray(parsed.aiCoordinationEvents)) parsed.aiCoordinationEvents = [];
+          if (!Array.isArray(parsed.aiEvidenceRecords)) parsed.aiEvidenceRecords = [];
+          if (!Array.isArray(parsed.aiRecommendations)) parsed.aiRecommendations = [];
+          if (!Array.isArray(parsed.aiResponsePlans)) parsed.aiResponsePlans = [];
+          if (!Array.isArray(parsed.aiPlanActions)) parsed.aiPlanActions = [];
+          if (!Array.isArray(parsed.aiApprovalRequests)) parsed.aiApprovalRequests = [];
+          if (!Array.isArray(parsed.aiApprovalEvents)) parsed.aiApprovalEvents = [];
+          if (!Array.isArray(parsed.aiConflicts)) parsed.aiConflicts = [];
+          if (!Array.isArray(parsed.aiSessionMemory)) parsed.aiSessionMemory = [];
+          if (!Array.isArray(parsed.aiSimulationSessions)) parsed.aiSimulationSessions = [];
+          if (!Array.isArray(parsed.aiSimulationResults)) parsed.aiSimulationResults = [];
+          if (!Array.isArray(parsed.aiTriggerEvents)) parsed.aiTriggerEvents = [];
           if (!parsed.settings.riskWeights) {
             parsed.settings.riskWeights = { ...DEFAULT_RISK_WEIGHTS };
           }
@@ -1785,6 +1853,21 @@ class PersistentStore {
     this.state.alerts = [...keepOp(this.state.alerts), ...demo.alerts];
     this.state.predictions = [...keepOp(this.state.predictions), ...demo.predictions];
     this.state.notifications = [...keepOp(this.state.notifications), ...demo.notifications];
+    this.state.aiCoordinationSessions = keepOp(this.state.aiCoordinationSessions);
+    this.state.aiAgentTasks = keepOp(this.state.aiAgentTasks);
+    this.state.aiAgentResults = keepOp(this.state.aiAgentResults);
+    this.state.aiCoordinationEvents = keepOp(this.state.aiCoordinationEvents);
+    this.state.aiEvidenceRecords = keepOp(this.state.aiEvidenceRecords);
+    this.state.aiRecommendations = keepOp(this.state.aiRecommendations);
+    this.state.aiResponsePlans = keepOp(this.state.aiResponsePlans);
+    this.state.aiPlanActions = keepOp(this.state.aiPlanActions);
+    this.state.aiApprovalRequests = keepOp(this.state.aiApprovalRequests);
+    this.state.aiApprovalEvents = keepOp(this.state.aiApprovalEvents);
+    this.state.aiConflicts = keepOp(this.state.aiConflicts);
+    this.state.aiSessionMemory = keepOp(this.state.aiSessionMemory);
+    this.state.aiSimulationSessions = keepOp(this.state.aiSimulationSessions);
+    this.state.aiSimulationResults = keepOp(this.state.aiSimulationResults);
+    this.state.aiTriggerEvents = keepOp(this.state.aiTriggerEvents);
     this.save();
   }
 

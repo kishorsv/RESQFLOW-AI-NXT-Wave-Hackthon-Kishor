@@ -7,6 +7,8 @@ import { WebSocketServer } from 'ws';
 import { z } from 'zod';
 import { createServer as createViteServer } from 'vite';
 import type {
+  AISimulationType,
+  CoordinationAgentId,
   DataMode,
   Dispatch,
   DispatchStatus,
@@ -22,6 +24,29 @@ import type {
   Vehicle,
   Warehouse,
 } from './src/shared/types.ts';
+import {
+  acknowledgeTriggerEvent,
+  addSessionMemoryEntry,
+  assertOrgAccess,
+  canAccessOrg,
+  cancelCoordinationSession,
+  compareSimulations,
+  computeAICoordinationAnalytics,
+  createSimulationSession,
+  decidePlanApproval,
+  ensureAgentRegistrySeeded,
+  executeApprovedPlan,
+  getAgentRegistry,
+  getAgentStatusSummary,
+  getSessionMemoryEntries,
+  initProactiveTriggerEngine,
+  modifyPlanActions,
+  rerunSingleAgentTask,
+  resolveConflictByHuman,
+  runIsolatedSimulation,
+  startCoordinationSession,
+  validatePlanNow,
+} from './server/coordinationEngine.ts';
 import {
   analyzeCoordinates,
   calculateIncidentWeatherRisk,
@@ -4730,12 +4755,570 @@ api.post('/logistics/ai/assist', requirePermission('ai:run'), async (req: Authed
 });
 
 // ============================================================================
-// 9. GEMINI AI SUITE ROUTES (ALL SERVER-SIDE)
+// 9. GEMINI AI SUITE & PHASE 6 MULTI-AGENT COORDINATION ROUTES
 // ============================================================================
 
-api.get('/ai/tasks', (req, res) => {
+function handlePhase6Error(res: express.Response, err: unknown, fallbackMsg: string) {
+  const code = typeof (err as any)?.statusCode === 'number' ? (err as any).statusCode : 400;
+  res.status(code).json({ error: err instanceof Error ? err.message : fallbackMsg });
+}
+
+// --- Coordination Sessions ---
+
+api.post('/ai/coordination/start', requirePermission('ai:coordinate'), async (req: AuthedRequest, res) => {
+  try {
+    const schema = z.object({
+      incidentId: z.string().nullable().optional(),
+      incident_id: z.string().nullable().optional(),
+      objective: z.string().max(1000).optional(),
+      mode: z.enum(['operational', 'demo']).default('demo'),
+      triggerSource: z
+        .enum(['manual_operator', 'incident_panel', 'proactive_trigger', 'reanalysis', 'api'])
+        .optional(),
+      waitForCompletion: z.boolean().optional(),
+      skipLiveAI: z.boolean().optional(),
+      timeoutMs: z.number().int().min(1000).max(30000).optional(),
+      simulateAgentFailureId: z
+        .enum([
+          'agent-emergency-intel',
+          'agent-environmental-intel',
+          'agent-resource-intel',
+          'agent-logistics-intel',
+          'agent-human-impact',
+          'agent-response-planner',
+          'agent-response-monitor',
+          'agent-safety-verifier',
+        ])
+        .optional(),
+    });
+    const parsed = schema.safeParse(req.body || {});
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'Invalid coordination start payload', details: parsed.error.flatten() });
+    }
+    const out = await startCoordinationSession({
+      incidentId: parsed.data.incidentId ?? parsed.data.incident_id ?? null,
+      objective: parsed.data.objective,
+      mode: parsed.data.mode,
+      actor: req.actor!,
+      triggerSource: parsed.data.triggerSource || 'manual_operator',
+      waitForCompletion: parsed.data.waitForCompletion !== false,
+      skipLiveAI: parsed.data.skipLiveAI,
+      timeoutMs: parsed.data.timeoutMs,
+      simulateAgentFailureId: parsed.data.simulateAgentFailureId,
+    });
+    res.status(201).json(out);
+  } catch (err) {
+    handlePhase6Error(res, err, 'Failed to start AI coordination session');
+  }
+});
+
+api.get('/ai/coordination/sessions', (req: AuthedRequest, res) => {
   const mode = parseMode(req.query.mode);
-  res.json({ tasks: store.state.aiTasks.filter((t) => t.mode === mode) });
+  const incidentId = typeof req.query.incidentId === 'string' ? req.query.incidentId : null;
+  const status = typeof req.query.status === 'string' ? req.query.status : null;
+  const sessions = store.state.aiCoordinationSessions.filter(
+    (s) =>
+      s.mode === mode &&
+      canAccessOrg(req.actor!, s.org_id) &&
+      (!incidentId || s.incident_id === incidentId) &&
+      (!status || s.status === status)
+  );
+  res.json({ sessions, total: sessions.length });
+});
+
+api.get('/ai/coordination/sessions/:session_id', (req: AuthedRequest, res) => {
+  try {
+    const session = store.state.aiCoordinationSessions.find((s) => s.session_id === req.params.session_id);
+    if (!session) return res.status(404).json({ error: 'Coordination session not found' });
+    assertOrgAccess(req.actor!, session.org_id, 'coordination session');
+
+    const tasks = store.state.aiAgentTasks.filter((t) => t.session_id === session.session_id);
+    const results = store.state.aiAgentResults.filter((r) => r.session_id === session.session_id);
+    const plan = store.state.aiResponsePlans.find((p) => p.plan_id === session.plan_id) || null;
+    const actions = plan ? store.state.aiPlanActions.filter((a) => a.plan_id === plan.plan_id) : [];
+    const approval = store.state.aiApprovalRequests.find((a) => a.session_id === session.session_id) || null;
+    const conflicts = store.state.aiConflicts.filter((c) => c.session_id === session.session_id);
+    const evidence = store.state.aiEvidenceRecords.filter((e) => e.session_id === session.session_id);
+    const memory = getSessionMemoryEntries(session.session_id, req.actor!);
+    const events = store.state.aiCoordinationEvents.filter((e) => e.session_id === session.session_id);
+
+    res.json({ session, tasks, results, plan, actions, approval, conflicts, evidence, memory, events });
+  } catch (err) {
+    handlePhase6Error(res, err, 'Failed to fetch coordination session');
+  }
+});
+
+api.get('/ai/coordination/sessions/:session_id/events', (req: AuthedRequest, res) => {
+  try {
+    const session = store.state.aiCoordinationSessions.find((s) => s.session_id === req.params.session_id);
+    if (!session) return res.status(404).json({ error: 'Coordination session not found' });
+    assertOrgAccess(req.actor!, session.org_id, 'coordination session');
+    const events = store.state.aiCoordinationEvents.filter((e) => e.session_id === session.session_id);
+    res.json({ session_id: session.session_id, events, total: events.length });
+  } catch (err) {
+    handlePhase6Error(res, err, 'Failed to fetch coordination events');
+  }
+});
+
+api.post('/ai/coordination/sessions/:session_id/cancel', requirePermission('ai:coordinate'), (req: AuthedRequest, res) => {
+  try {
+    const session = cancelCoordinationSession(req.params.session_id, req.actor!);
+    res.json({ session });
+  } catch (err) {
+    handlePhase6Error(res, err, 'Failed to cancel coordination session');
+  }
+});
+
+api.post('/ai/coordination/sessions/:session_id/reanalyze', requirePermission('ai:coordinate'), async (req: AuthedRequest, res) => {
+  try {
+    const prior = store.state.aiCoordinationSessions.find((s) => s.session_id === req.params.session_id);
+    if (!prior) return res.status(404).json({ error: 'Coordination session not found' });
+    assertOrgAccess(req.actor!, prior.org_id, 'coordination session');
+
+    const out = await startCoordinationSession({
+      incidentId: prior.incident_id,
+      objective: typeof req.body?.objective === 'string' && req.body.objective.trim() ? req.body.objective : prior.objective,
+      mode: prior.mode,
+      actor: req.actor!,
+      triggerSource: 'reanalysis',
+      waitForCompletion: req.body?.waitForCompletion !== false,
+      skipLiveAI: Boolean(req.body?.skipLiveAI),
+    });
+    res.status(201).json({ ...out, reanalyzed_from: prior.session_id });
+  } catch (err) {
+    handlePhase6Error(res, err, 'Failed to reanalyze coordination session');
+  }
+});
+
+// --- Agent Registry & Tasks ---
+
+api.get('/ai/agents', (_req, res) => {
+  const agents = getAgentRegistry();
+  res.json({ agents, versions: store.state.aiAgentVersions });
+});
+
+api.get('/ai/agents/status', (_req, res) => {
+  res.json(getAgentStatusSummary());
+});
+
+api.get('/ai/agents/:agent_id', (req, res) => {
+  const agents = getAgentRegistry();
+  const agent = agents.find((a) => a.agent_id === req.params.agent_id);
+  if (!agent) return res.status(404).json({ error: 'Agent not found in registry' });
+  const versions = store.state.aiAgentVersions.filter((v) => v.agent_id === agent.agent_id);
+  res.json({ agent, versions });
+});
+
+api.get('/ai/agents/:agent_id/history', (req: AuthedRequest, res) => {
+  const mode = parseMode(req.query.mode);
+  const agentId = req.params.agent_id as CoordinationAgentId;
+  const tasks = store.state.aiAgentTasks.filter(
+    (t) => t.agent_id === agentId && t.mode === mode && canAccessOrg(req.actor!, t.org_id)
+  );
+  const results = store.state.aiAgentResults.filter(
+    (r) => r.agent_id === agentId && r.mode === mode && canAccessOrg(req.actor!, r.org_id)
+  );
+  res.json({ agent_id: agentId, tasks, results });
+});
+
+api.post('/ai/agents/:agent_id/rerun', requirePermission('ai:coordinate'), async (req: AuthedRequest, res) => {
+  try {
+    const sessionId = String(req.body?.sessionId || req.body?.session_id || '');
+    if (!sessionId) return res.status(400).json({ error: 'sessionId is required to rerun an agent' });
+    const out = await rerunSingleAgentTask({
+      sessionId,
+      agentId: req.params.agent_id as CoordinationAgentId,
+      actor: req.actor!,
+    });
+    res.json(out);
+  } catch (err) {
+    handlePhase6Error(res, err, 'Failed to rerun agent');
+  }
+});
+
+// Preserves backwards compatibility ({ tasks }) while exposing Phase 6 multi-agent tasks ({ agentTasks })
+api.get('/ai/tasks', (req: AuthedRequest, res) => {
+  const mode = parseMode(req.query.mode);
+  const sessionId = typeof req.query.sessionId === 'string' ? req.query.sessionId : null;
+  const agentTasks = store.state.aiAgentTasks.filter(
+    (t) => t.mode === mode && canAccessOrg(req.actor!, t.org_id) && (!sessionId || t.session_id === sessionId)
+  );
+  res.json({
+    tasks: store.state.aiTasks.filter((t) => t.mode === mode),
+    agentTasks,
+  });
+});
+
+api.get('/ai/tasks/:task_id', (req: AuthedRequest, res) => {
+  try {
+    const task = store.state.aiAgentTasks.find((t) => t.task_id === req.params.task_id);
+    if (!task) return res.status(404).json({ error: 'Agent task not found' });
+    assertOrgAccess(req.actor!, task.org_id, 'agent task');
+    const result = store.state.aiAgentResults.find((r) => r.task_id === task.task_id) || null;
+    res.json({ task, result });
+  } catch (err) {
+    handlePhase6Error(res, err, 'Failed to fetch agent task');
+  }
+});
+
+// --- Plans & Human Approvals ---
+
+api.get('/ai/plans', (req: AuthedRequest, res) => {
+  const mode = parseMode(req.query.mode);
+  const status = typeof req.query.status === 'string' ? req.query.status : null;
+  const incidentId = typeof req.query.incidentId === 'string' ? req.query.incidentId : null;
+  const plans = store.state.aiResponsePlans.filter(
+    (p) =>
+      p.mode === mode &&
+      canAccessOrg(req.actor!, p.org_id) &&
+      (!status || p.status === status) &&
+      (!incidentId || p.incident_id === incidentId)
+  );
+  res.json({ plans, total: plans.length });
+});
+
+api.get('/ai/plans/:plan_id', (req: AuthedRequest, res) => {
+  try {
+    const plan = store.state.aiResponsePlans.find((p) => p.plan_id === req.params.plan_id);
+    if (!plan) return res.status(404).json({ error: 'Response plan not found' });
+    assertOrgAccess(req.actor!, plan.org_id, 'response plan');
+    const actions = store.state.aiPlanActions.filter((a) => a.plan_id === plan.plan_id);
+    const approval = store.state.aiApprovalRequests.find((a) => a.plan_id === plan.plan_id) || null;
+    const approvalEvents = store.state.aiApprovalEvents.filter((e) => e.plan_id === plan.plan_id);
+    const conflicts = store.state.aiConflicts.filter((c) => c.plan_id === plan.plan_id);
+    res.json({ plan, actions, approval, approvalEvents, conflicts });
+  } catch (err) {
+    handlePhase6Error(res, err, 'Failed to fetch response plan');
+  }
+});
+
+api.post('/ai/plans/:plan_id/validate', requirePermission('ai:coordinate'), (req: AuthedRequest, res) => {
+  try {
+    const out = validatePlanNow(req.params.plan_id, req.actor!);
+    res.json(out);
+  } catch (err) {
+    handlePhase6Error(res, err, 'Failed to validate response plan');
+  }
+});
+
+api.post('/ai/plans/:plan_id/approve', requirePermission('ai:plan_approve'), (req: AuthedRequest, res) => {
+  try {
+    const out = decidePlanApproval({
+      planId: req.params.plan_id,
+      decision: 'APPROVE',
+      note: typeof req.body?.note === 'string' ? req.body.note : undefined,
+      actionIds: Array.isArray(req.body?.actionIds) ? req.body.actionIds : undefined,
+      actor: req.actor!,
+    });
+    res.json(out);
+  } catch (err) {
+    handlePhase6Error(res, err, 'Failed to approve response plan');
+  }
+});
+
+api.post('/ai/plans/:plan_id/reject', requirePermission('ai:plan_approve'), (req: AuthedRequest, res) => {
+  try {
+    const out = decidePlanApproval({
+      planId: req.params.plan_id,
+      decision: 'REJECT',
+      note: typeof req.body?.reason === 'string' ? req.body.reason : typeof req.body?.note === 'string' ? req.body.note : undefined,
+      actor: req.actor!,
+    });
+    res.json(out);
+  } catch (err) {
+    handlePhase6Error(res, err, 'Failed to reject response plan');
+  }
+});
+
+api.post('/ai/plans/:plan_id/defer', requirePermission('ai:plan_approve'), (req: AuthedRequest, res) => {
+  try {
+    const out = decidePlanApproval({
+      planId: req.params.plan_id,
+      decision: 'DEFER',
+      note: typeof req.body?.note === 'string' ? req.body.note : undefined,
+      actor: req.actor!,
+    });
+    res.json(out);
+  } catch (err) {
+    handlePhase6Error(res, err, 'Failed to defer response plan');
+  }
+});
+
+api.post('/ai/plans/:plan_id/modify', requirePermission('ai:plan_approve'), (req: AuthedRequest, res) => {
+  try {
+    const schema = z.object({
+      modificationNotes: z.string().min(2).max(800),
+      actionUpdates: z
+        .array(
+          z.object({
+            action_id: z.string().min(1),
+            status: z.enum(['APPROVED', 'MODIFIED', 'REJECTED', 'DEFERRED']).optional(),
+            modified_parameters: z.record(z.string(), z.unknown()).optional(),
+          })
+        )
+        .default([]),
+    });
+    const parsed = schema.safeParse(req.body || {});
+    if (!parsed.success) return res.status(400).json({ error: 'Invalid plan modification payload' });
+    const out = modifyPlanActions({
+      planId: req.params.plan_id,
+      actor: req.actor!,
+      modificationNotes: parsed.data.modificationNotes,
+      actionUpdates: parsed.data.actionUpdates,
+    });
+    res.json(out);
+  } catch (err) {
+    handlePhase6Error(res, err, 'Failed to modify response plan');
+  }
+});
+
+api.post('/ai/plans/:plan_id/execute', requirePermission('ai:plan_execute'), async (req: AuthedRequest, res) => {
+  try {
+    const out = await executeApprovedPlan({
+      planId: req.params.plan_id,
+      actor: req.actor!,
+    });
+    res.json(out);
+  } catch (err) {
+    handlePhase6Error(res, err, 'Failed to execute approved plan');
+  }
+});
+
+api.get('/ai/approvals', (req: AuthedRequest, res) => {
+  const mode = parseMode(req.query.mode);
+  const status = typeof req.query.status === 'string' ? req.query.status : null;
+  const approvals = store.state.aiApprovalRequests.filter(
+    (a) => a.mode === mode && canAccessOrg(req.actor!, a.org_id) && (!status || a.status === status)
+  );
+  const events = store.state.aiApprovalEvents
+    .filter((e) => e.mode === mode && canAccessOrg(req.actor!, e.org_id))
+    .slice(0, 60);
+  res.json({ approvals, events });
+});
+
+// --- Evidence Explorer ---
+
+api.get('/ai/evidence', (req: AuthedRequest, res) => {
+  const mode = parseMode(req.query.mode);
+  const sessionId = typeof req.query.sessionId === 'string' ? req.query.sessionId : null;
+  const classification = typeof req.query.classification === 'string' ? req.query.classification : null;
+  const sourceType = typeof req.query.sourceType === 'string' ? req.query.sourceType : null;
+  const evidence = store.state.aiEvidenceRecords.filter(
+    (e) =>
+      e.mode === mode &&
+      canAccessOrg(req.actor!, e.org_id) &&
+      (!sessionId || e.session_id === sessionId) &&
+      (!classification || e.claim_classification === classification) &&
+      (!sourceType || e.source_type === sourceType)
+  );
+  res.json({ evidence: evidence.slice(0, 200), total: evidence.length });
+});
+
+api.get('/ai/evidence/:evidence_id', (req: AuthedRequest, res) => {
+  try {
+    const ev = store.state.aiEvidenceRecords.find((e) => e.evidence_id === req.params.evidence_id);
+    if (!ev) return res.status(404).json({ error: 'Evidence record not found' });
+    assertOrgAccess(req.actor!, ev.org_id, 'evidence record');
+    res.json({ evidence: ev });
+  } catch (err) {
+    handlePhase6Error(res, err, 'Failed to fetch evidence record');
+  }
+});
+
+// --- Conflicts ---
+
+api.get('/ai/conflicts', (req: AuthedRequest, res) => {
+  const mode = parseMode(req.query.mode);
+  const sessionId = typeof req.query.sessionId === 'string' ? req.query.sessionId : null;
+  const status = typeof req.query.status === 'string' ? req.query.status : null;
+  const conflicts = store.state.aiConflicts.filter(
+    (c) =>
+      c.mode === mode &&
+      canAccessOrg(req.actor!, c.org_id) &&
+      (!sessionId || c.session_id === sessionId) &&
+      (!status || c.resolution_status === status)
+  );
+  res.json({ conflicts, total: conflicts.length });
+});
+
+api.post('/ai/conflicts/:conflict_id/resolve', requirePermission('ai:conflict_resolve'), (req: AuthedRequest, res) => {
+  try {
+    const schema = z.object({
+      resolutionNote: z.string().min(3).max(800),
+      resolutionStrategy: z.string().max(500).optional(),
+    });
+    const parsed = schema.safeParse(req.body || {});
+    if (!parsed.success) return res.status(400).json({ error: 'resolutionNote (min 3 chars) is required' });
+    const conflict = resolveConflictByHuman({
+      conflictId: req.params.conflict_id,
+      resolutionNote: parsed.data.resolutionNote,
+      resolutionStrategy: parsed.data.resolutionStrategy,
+      actor: req.actor!,
+    });
+    res.json({ conflict });
+  } catch (err) {
+    handlePhase6Error(res, err, 'Failed to resolve conflict');
+  }
+});
+
+// --- Session Coordination Memory ---
+
+api.get('/ai/sessions/:session_id/memory', (req: AuthedRequest, res) => {
+  try {
+    const memory = getSessionMemoryEntries(req.params.session_id, req.actor!);
+    res.json({ session_id: req.params.session_id, memory, total: memory.length });
+  } catch (err) {
+    handlePhase6Error(res, err, 'Failed to read session memory');
+  }
+});
+
+api.post('/ai/sessions/:session_id/memory', requirePermission('ai:memory_write'), (req: AuthedRequest, res) => {
+  try {
+    const session = store.state.aiCoordinationSessions.find((s) => s.session_id === req.params.session_id);
+    if (!session) return res.status(404).json({ error: 'Coordination session not found' });
+    assertOrgAccess(req.actor!, session.org_id, 'coordination session');
+
+    const schema = z.object({
+      memoryType: z.enum(['session_context', 'verified_incident_history', 'human_decision', 'ai_conclusion']),
+      title: z.string().min(2).max(200),
+      content: z.string().min(2).max(2000),
+      sourceRefs: z.array(z.string()).optional(),
+      ttlHours: z.number().min(1).max(720).optional(),
+    });
+    const parsed = schema.safeParse(req.body || {});
+    if (!parsed.success) return res.status(400).json({ error: 'Invalid memory entry payload' });
+
+    const entry = addSessionMemoryEntry({
+      sessionId: session.session_id,
+      incidentId: session.incident_id,
+      orgId: session.org_id,
+      memoryType: parsed.data.memoryType,
+      title: parsed.data.title,
+      content: parsed.data.content,
+      sourceRefs: parsed.data.sourceRefs,
+      createdBy: req.actor!.name,
+      ttlHours: parsed.data.ttlHours,
+      mode: session.mode,
+    });
+    res.status(201).json({ memory: entry });
+  } catch (err) {
+    handlePhase6Error(res, err, 'Failed to create memory entry');
+  }
+});
+
+// --- Isolated Scenario Simulation Engine ---
+
+const SIMULATION_TYPES: [AISimulationType, ...AISimulationType[]] = [
+  'flood_escalation',
+  'rainfall_increase',
+  'warehouse_closure',
+  'resource_shortage',
+  'vehicle_breakdown',
+  'route_disruption',
+  'new_emergency_request',
+  'population_increase',
+  'delivery_delay',
+  'power_outage',
+  'multi_incident',
+];
+
+api.post('/ai/simulations', requirePermission('ai:simulate'), (req: AuthedRequest, res) => {
+  try {
+    const schema = z.object({
+      title: z.string().min(3).max(180),
+      scenarioType: z.enum(SIMULATION_TYPES),
+      incidentId: z.string().nullable().optional(),
+      parameters: z.record(z.string(), z.unknown()).optional(),
+      mode: z.enum(['operational', 'demo']).default('demo'),
+    });
+    const parsed = schema.safeParse(req.body || {});
+    if (!parsed.success) return res.status(400).json({ error: 'Invalid simulation payload', details: parsed.error.flatten() });
+
+    const simulation = createSimulationSession({
+      title: parsed.data.title,
+      scenarioType: parsed.data.scenarioType,
+      incidentId: parsed.data.incidentId ?? null,
+      parameters: parsed.data.parameters,
+      mode: parsed.data.mode,
+      actor: req.actor!,
+    });
+    res.status(201).json({ simulation });
+  } catch (err) {
+    handlePhase6Error(res, err, 'Failed to create simulation');
+  }
+});
+
+api.get('/ai/simulations', (req: AuthedRequest, res) => {
+  const mode = parseMode(req.query.mode);
+  const simulations = store.state.aiSimulationSessions.filter(
+    (s) => s.mode === mode && canAccessOrg(req.actor!, s.org_id)
+  );
+  const results = store.state.aiSimulationResults.filter(
+    (r) => r.mode === mode && canAccessOrg(req.actor!, r.org_id)
+  );
+  res.json({ label: 'SIMULATION — NOT A LIVE EMERGENCY', simulations, results });
+});
+
+api.post('/ai/simulations/compare', requirePermission('ai:simulate'), (req: AuthedRequest, res) => {
+  try {
+    const schema = z.object({
+      simulationIds: z.array(z.string().min(1)).min(1).max(10),
+    });
+    const parsed = schema.safeParse(req.body || {});
+    if (!parsed.success) return res.status(400).json({ error: 'simulationIds array (1–10) required' });
+    const comparison = compareSimulations(parsed.data.simulationIds, req.actor!);
+    res.json(comparison);
+  } catch (err) {
+    handlePhase6Error(res, err, 'Failed to compare simulations');
+  }
+});
+
+api.get('/ai/simulations/:simulation_id', (req: AuthedRequest, res) => {
+  try {
+    const simulation = store.state.aiSimulationSessions.find((s) => s.simulation_id === req.params.simulation_id);
+    if (!simulation) return res.status(404).json({ error: 'Simulation not found' });
+    assertOrgAccess(req.actor!, simulation.org_id, 'simulation');
+    const result = store.state.aiSimulationResults.find((r) => r.simulation_id === simulation.simulation_id) || null;
+    res.json({ simulation, result });
+  } catch (err) {
+    handlePhase6Error(res, err, 'Failed to fetch simulation');
+  }
+});
+
+api.post('/ai/simulations/:simulation_id/run', requirePermission('ai:simulate'), (req: AuthedRequest, res) => {
+  try {
+    const out = runIsolatedSimulation(req.params.simulation_id, req.actor!);
+    res.json(out);
+  } catch (err) {
+    handlePhase6Error(res, err, 'Failed to run simulation');
+  }
+});
+
+// --- Proactive Monitoring Triggers ---
+
+api.get('/ai/monitoring/triggers', (req: AuthedRequest, res) => {
+  const mode = parseMode(req.query.mode);
+  const status = typeof req.query.status === 'string' ? req.query.status : null;
+  const triggers = store.state.aiTriggerEvents.filter(
+    (t) => t.mode === mode && canAccessOrg(req.actor!, t.org_id) && (!status || t.status === status)
+  );
+  res.json({ triggers, total: triggers.length });
+});
+
+api.post('/ai/monitoring/triggers/:trigger_id/acknowledge', requirePermission('ai:monitoring_manage'), (req: AuthedRequest, res) => {
+  try {
+    const trigger = acknowledgeTriggerEvent(req.params.trigger_id, req.actor!);
+    res.json({ trigger });
+  } catch (err) {
+    handlePhase6Error(res, err, 'Failed to acknowledge trigger');
+  }
+});
+
+// --- AI Coordination Analytics ---
+
+api.get('/ai/analytics', (req: AuthedRequest, res) => {
+  const mode = parseMode(req.query.mode);
+  res.json(computeAICoordinationAnalytics(mode, req.actor!));
 });
 
 api.post('/ai/agent', requirePermission('ai:run'), async (req: AuthedRequest, res) => {
@@ -5094,6 +5677,9 @@ app.use('/api/v1', api);
 // ============================================================================
 
 async function startServer() {
+  ensureAgentRegistrySeeded();
+  initProactiveTriggerEngine();
+
   const server = http.createServer(app);
   const eventsWss = new WebSocketServer({ noServer: true });
   const liveVoiceWss = new WebSocketServer({ noServer: true });

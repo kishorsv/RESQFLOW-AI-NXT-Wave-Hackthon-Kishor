@@ -59,6 +59,13 @@ export const PERMISSIONS: Record<string, UserRole[]> = {
   'delivery:confirm': ['super_admin', 'emergency_commander', 'logistics_manager', 'field_responder', 'warehouse_operator'],
   'delivery:verify': ['super_admin', 'emergency_commander', 'logistics_manager'],
   'ai:run': ['super_admin', 'emergency_commander', 'logistics_manager', 'analyst', 'field_responder'],
+  'ai:coordinate': ['super_admin', 'emergency_commander', 'logistics_manager', 'analyst'],
+  'ai:plan_approve': ['super_admin', 'emergency_commander'],
+  'ai:plan_execute': ['super_admin', 'emergency_commander'],
+  'ai:conflict_resolve': ['super_admin', 'emergency_commander', 'logistics_manager'],
+  'ai:memory_write': ['super_admin', 'emergency_commander', 'logistics_manager', 'analyst'],
+  'ai:simulate': ['super_admin', 'emergency_commander', 'logistics_manager', 'analyst'],
+  'ai:monitoring_manage': ['super_admin', 'emergency_commander', 'logistics_manager', 'analyst'],
   'admin:reset_demo': ['super_admin', 'emergency_commander'],
 };
 
