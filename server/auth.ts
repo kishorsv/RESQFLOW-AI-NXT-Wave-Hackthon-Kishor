@@ -8,7 +8,7 @@ import type { AuthUserProfile, UserRole } from '../src/shared/types.ts';
 import { store, type AuthSessionRecord, type AuthUserRecord } from './store.ts';
 
 export const SESSION_COOKIE_NAME = 'resqflow_session';
-const SESSION_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours sliding session
+export const SESSION_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours authenticated session
 const RESET_TOKEN_TTL_MS = 15 * 60 * 1000; // 15 minutes single-use token
 const INITIAL_ADMIN_EMAIL = 'kishukishorsv123@gmail.com';
 const DEFAULT_ORG_ID = 'org-central-cmd';
@@ -24,15 +24,42 @@ const ALL_VALID_ROLES: UserRole[] = [
   'citizen_reporter',
 ];
 
+function sanitizeEnvValue(raw: string | undefined): string {
+  if (!raw) return '';
+  let val = raw.trim();
+  if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+    val = val.slice(1, -1).trim();
+  }
+  return val;
+}
+
+function isValidFirebaseProjectId(value: string): boolean {
+  if (!value || /^(your|my|replace|placeholder|example|test|remixed-project-id)/i.test(value)) {
+    return false;
+  }
+  // GCP/Firebase project IDs must be 6-30 chars, start with a lowercase letter, and contain only lowercase letters, digits, or hyphens
+  return /^[a-z][a-z0-9-]{4,28}[a-z0-9]$/.test(value);
+}
+
+function isValidFirebaseApiKey(value: string): boolean {
+  return /^AIza[0-9A-Za-z_-]{30,50}$/.test(value);
+}
+
 // Load provisioned Firebase projectId for strict RS256 ID token aud/iss verification
 function loadFirebaseProjectId(): string {
-  const fromEnv = (process.env.FIREBASE_PROJECT_ID || process.env.VITE_FIREBASE_PROJECT_ID || '').trim();
-  if (fromEnv) return fromEnv;
+  const envProjectId = sanitizeEnvValue(process.env.FIREBASE_PROJECT_ID || process.env.VITE_FIREBASE_PROJECT_ID);
+  const envApiKey = sanitizeEnvValue(process.env.VITE_FIREBASE_API_KEY);
+  const envApiKeyOk = !envApiKey || isValidFirebaseApiKey(envApiKey);
+
+  if (envProjectId && isValidFirebaseProjectId(envProjectId) && envApiKeyOk) {
+    return envProjectId;
+  }
   try {
     const cfgPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
     if (fs.existsSync(cfgPath)) {
       const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as { projectId?: string };
-      if (parsed.projectId) return parsed.projectId;
+      const cfgId = sanitizeEnvValue(parsed.projectId);
+      if (cfgId && isValidFirebaseProjectId(cfgId)) return cfgId;
     }
   } catch {
     // Fallback empty
@@ -44,6 +71,70 @@ const FIREBASE_PROJECT_ID = loadFirebaseProjectId();
 
 export function getFirebaseProjectId(): string {
   return FIREBASE_PROJECT_ID;
+}
+
+export interface PublicFirebaseWebConfig {
+  apiKey: string;
+  authDomain: string;
+  projectId: string;
+  storageBucket: string;
+  messagingSenderId: string;
+  appId: string;
+}
+
+export function getPublicFirebaseWebConfig(requestHost?: string): PublicFirebaseWebConfig | null {
+  const envApiKey = sanitizeEnvValue(process.env.VITE_FIREBASE_API_KEY);
+  const envProjectId = sanitizeEnvValue(process.env.FIREBASE_PROJECT_ID || process.env.VITE_FIREBASE_PROJECT_ID);
+  const envAuthDomain = sanitizeEnvValue(process.env.VITE_FIREBASE_AUTH_DOMAIN);
+  const envStorageBucket = sanitizeEnvValue(process.env.VITE_FIREBASE_STORAGE_BUCKET);
+  const envMessagingSenderId = sanitizeEnvValue(process.env.VITE_FIREBASE_MESSAGING_SENDER_ID);
+  const envAppId = sanitizeEnvValue(process.env.VITE_FIREBASE_APP_ID);
+
+  const safeRequestHost = sanitizeEnvValue(requestHost);
+  const hostIsValidDomain =
+    Boolean(safeRequestHost) &&
+    /^[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/.test(safeRequestHost) &&
+    !safeRequestHost.includes(':');
+
+  if (envApiKey && isValidFirebaseApiKey(envApiKey) && envProjectId && isValidFirebaseProjectId(envProjectId)) {
+    return {
+      apiKey: envApiKey,
+      authDomain:
+        (hostIsValidDomain ? safeRequestHost : '') ||
+        envAuthDomain ||
+        `${envProjectId}.firebaseapp.com`,
+      projectId: envProjectId,
+      storageBucket: envStorageBucket || `${envProjectId}.firebasestorage.app`,
+      messagingSenderId: envMessagingSenderId,
+      appId: envAppId,
+    };
+  }
+
+  try {
+    const cfgPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
+    if (fs.existsSync(cfgPath)) {
+      const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as Partial<PublicFirebaseWebConfig>;
+      const apiKey = sanitizeEnvValue(parsed.apiKey);
+      const projectId = sanitizeEnvValue(parsed.projectId);
+      if (apiKey && isValidFirebaseApiKey(apiKey) && projectId && isValidFirebaseProjectId(projectId)) {
+        return {
+          apiKey,
+          authDomain:
+            (hostIsValidDomain ? safeRequestHost : '') ||
+            sanitizeEnvValue(parsed.authDomain) ||
+            `${projectId}.firebaseapp.com`,
+          projectId,
+          storageBucket: sanitizeEnvValue(parsed.storageBucket) || `${projectId}.firebasestorage.app`,
+          messagingSenderId: sanitizeEnvValue(parsed.messagingSenderId),
+          appId: sanitizeEnvValue(parsed.appId),
+        };
+      }
+    }
+  } catch {
+    // ignore
+  }
+
+  return null;
 }
 
 const GOOGLE_CERTS_URL =
@@ -387,10 +478,9 @@ export function resolveSessionByRawToken(rawToken: string | null, viaCookie = fa
     return null;
   }
 
-  // Sliding session refresh if older than 15 minutes
-  if (now - new Date(session.lastSeenAt).getTime() > 15 * 60 * 1000) {
+  // Track recent activity without silently shifting explicit session expiry
+  if (now - new Date(session.lastSeenAt).getTime() > 5 * 60 * 1000) {
     session.lastSeenAt = new Date(now).toISOString();
-    session.expiresAt = new Date(now + SESSION_TTL_MS).toISOString();
     store.save();
   }
 
@@ -600,16 +690,71 @@ export function createAuthRouter(): express.Router {
   // GET /api/v1/auth/session — Verify and restore current session
   router.get('/session', (req, res) => {
     const resolved = resolveSessionFromRequest(req);
+    const serverNow = new Date().toISOString();
     if (!resolved) {
       return res.status(200).json({
         authenticated: false,
         user: null,
+        serverNow,
       });
     }
     return res.status(200).json({
       authenticated: true,
       user: toPublicUserProfile(resolved.user),
       sessionExpiresAt: resolved.session.expiresAt,
+      sessionDurationMs: SESSION_TTL_MS,
+      serverNow,
+    });
+  });
+
+  // POST /api/v1/auth/refresh — Explicitly extend active session lifetime and refresh cookie TTL
+  router.post('/refresh', authRateLimit(30), verifyCsrfForCookieAuth, (req, res) => {
+    const { token, viaCookie } = extractRawSessionToken(req);
+    const resolved = resolveSessionByRawToken(token, viaCookie);
+    if (!resolved || !token) {
+      return res.status(401).json({
+        error: 'Your session has expired. Please sign in again.',
+        code: 'AUTH_REQUIRED',
+      });
+    }
+
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const newExpiresIso = new Date(nowMs + SESSION_TTL_MS).toISOString();
+    resolved.session.lastSeenAt = nowIso;
+    resolved.session.expiresAt = newExpiresIso;
+    store.save();
+
+    // Refresh HttpOnly cookie Max-Age so browser persistence matches extended server expiry
+    setSessionCookie(req, res, token);
+
+    store.addAudit({
+      actor: resolved.user.name,
+      role: resolved.user.role,
+      orgId: resolved.user.orgId,
+      action: 'auth.session_refreshed',
+      entityType: 'user',
+      entityId: resolved.user.id,
+      summary: 'Refreshed active authentication session (+24h).',
+      mode: 'operational',
+    });
+
+    return res.status(200).json({
+      ok: true,
+      authenticated: true,
+      user: toPublicUserProfile(resolved.user),
+      sessionExpiresAt: newExpiresIso,
+      sessionDurationMs: SESSION_TTL_MS,
+      serverNow: nowIso,
+    });
+  });
+
+  // GET /api/v1/auth/firebase-status — Non-sensitive server-side Firebase project diagnostic
+  router.get('/firebase-status', (_req, res) => {
+    return res.status(200).json({
+      configured: Boolean(FIREBASE_PROJECT_ID),
+      projectId: FIREBASE_PROJECT_ID || null,
+      authProxyPath: '/__/auth/handler',
     });
   });
 
@@ -682,6 +827,8 @@ export function createAuthRouter(): express.Router {
       user: toPublicUserProfile(newUser),
       sessionToken: rawToken,
       sessionExpiresAt: session.expiresAt,
+      sessionDurationMs: SESSION_TTL_MS,
+      serverNow: now,
     });
   });
 
@@ -742,6 +889,8 @@ export function createAuthRouter(): express.Router {
       user: toPublicUserProfile(user),
       sessionToken: rawToken,
       sessionExpiresAt: session.expiresAt,
+      sessionDurationMs: SESSION_TTL_MS,
+      serverNow: now,
     });
   });
 
@@ -777,6 +926,8 @@ export function createAuthRouter(): express.Router {
         user: toPublicUserProfile(user),
         sessionToken: rawToken,
         sessionExpiresAt: session.expiresAt,
+        sessionDurationMs: SESSION_TTL_MS,
+        serverNow: new Date().toISOString(),
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Google authentication token could not be verified.';
@@ -978,6 +1129,8 @@ export function createAuthRouter(): express.Router {
       user: toPublicUserProfile(user),
       sessionToken: rawToken,
       sessionExpiresAt: session.expiresAt,
+      sessionDurationMs: SESSION_TTL_MS,
+      serverNow: new Date().toISOString(),
       message: 'Password updated successfully.',
     });
   });

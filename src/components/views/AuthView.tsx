@@ -18,11 +18,10 @@ import {
 } from 'lucide-react';
 import { apiRequest, setSessionToken } from '../../lib/api';
 import {
+  firebaseConfigDiagnostics,
   isRunningInIframe,
   mapFirebaseAuthError,
-  signInWithGoogleIdentity,
   startGoogleSignInRedirect,
-  syncFirestoreUserProfile,
 } from '../../lib/firebase';
 import {
   buildLoginUrl,
@@ -34,15 +33,27 @@ import {
 import type { AuthUserProfile, UserRole } from '../../shared/types';
 import { BrandMark } from '../ui/BrandMark';
 
+export interface SessionTimingMeta {
+  sessionExpiresAt?: string | null;
+  sessionDurationMs?: number | null;
+  serverNow?: string | null;
+}
+
 interface AuthViewProps {
   mode: Extract<AppRouteKind, 'login' | 'signup' | 'forgot-password' | 'reset-password' | 'auth-callback'>;
   nextPath: string | null;
   resetToken: string | null;
   sessionNotice: string | null;
   externalError?: string | null;
+  externalErrorRetryable?: boolean;
   onClearSessionNotice: () => void;
   onClearExternalError?: () => void;
-  onAuthenticated: (user: AuthUserProfile, sessionToken: string | null, destination: string) => void;
+  onAuthenticated: (
+    user: AuthUserProfile,
+    sessionToken: string | null,
+    destination: string,
+    sessionMeta?: SessionTimingMeta
+  ) => void;
 }
 
 const SIGNUP_ROLE_OPTIONS: { value: UserRole; label: string; desc: string }[] = [
@@ -57,6 +68,7 @@ export const AuthView: React.FC<AuthViewProps> = ({
   resetToken,
   sessionNotice,
   externalError = null,
+  externalErrorRetryable = true,
   onClearSessionNotice,
   onClearExternalError,
   onAuthenticated,
@@ -103,8 +115,10 @@ export const AuthView: React.FC<AuthViewProps> = ({
 
   const allPasswordChecksPass = passwordChecks.every((c) => c.ok);
 
-  const handleGoogleSignIn = async () => {
-    if (submitting || googleLoading) return;
+  const firebaseConfigReady = firebaseConfigDiagnostics.valid;
+
+  const handleGoogleRedirectSignIn = () => {
+    if (submitting || googleLoading || !firebaseConfigReady) return;
     setError(null);
     setSuccessMessage(null);
     setIframeGoogleNotice(false);
@@ -118,50 +132,14 @@ export const AuthView: React.FC<AuthViewProps> = ({
     }
 
     setGoogleLoading(true);
-    setStatusMessage('Connecting to Google...');
+    setStatusMessage('Redirecting to Google...');
 
-    try {
-      const { user: fbUser, idToken } = await signInWithGoogleIdentity();
-      setStatusMessage('Preparing your command center...');
-
-      const roleToAssign = mode === 'signup' ? signupRole : undefined;
-      const res = await apiRequest<{
-        authenticated: boolean;
-        user: AuthUserProfile;
-        sessionToken?: string;
-      }>('/auth/firebase-exchange', {
-        method: 'POST',
-        body: { idToken, role: roleToAssign },
-      });
-
-      await syncFirestoreUserProfile(fbUser, res.user.role);
-      setSessionToken(res.sessionToken || null);
-      onAuthenticated(res.user, res.sessionToken || null, destination);
-    } catch (err: unknown) {
-      const errCode =
-        typeof err === 'object' && err !== null && 'code' in err
-          ? String((err as { code?: unknown }).code || '')
-          : '';
-
-      if (errCode === 'auth/popup-blocked') {
-        setStatusMessage('Popup blocked. Falling back to redirect...');
-        try {
-          await startGoogleSignInRedirect(destination);
-          return;
-        } catch (redirectErr) {
-          setError(mapFirebaseAuthError(redirectErr));
-          setStatusMessage(null);
-        }
-      } else if (errCode === 'auth/popup-closed-by-user' || errCode === 'auth/cancelled-popup-request') {
-        // User closed the popup window; clean state quietly
-        setStatusMessage(null);
-      } else {
-        setError(mapFirebaseAuthError(err));
-        setStatusMessage(null);
-      }
-    } finally {
+    // Invoke redirect directly from the user click handler without unrelated async delays
+    void startGoogleSignInRedirect(destination).catch((err) => {
+      setError(mapFirebaseAuthError(err));
+      setStatusMessage(null);
       setGoogleLoading(false);
-    }
+    });
   };
 
   const handleLoginSubmit = async (e: React.FormEvent) => {
@@ -184,13 +162,20 @@ export const AuthView: React.FC<AuthViewProps> = ({
         authenticated: boolean;
         user: AuthUserProfile;
         sessionToken?: string;
+        sessionExpiresAt?: string;
+        sessionDurationMs?: number;
+        serverNow?: string;
       }>('/auth/login', {
         method: 'POST',
         body: { email: trimmedEmail, password },
       });
       setStatusMessage('Preparing your command center...');
       setSessionToken(res.sessionToken || null);
-      onAuthenticated(res.user, res.sessionToken || null, destination);
+      onAuthenticated(res.user, res.sessionToken || null, destination, {
+        sessionExpiresAt: res.sessionExpiresAt,
+        sessionDurationMs: res.sessionDurationMs,
+        serverNow: res.serverNow,
+      });
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to sign in. Please verify your credentials.');
       setStatusMessage(null);
@@ -230,6 +215,9 @@ export const AuthView: React.FC<AuthViewProps> = ({
         authenticated: boolean;
         user: AuthUserProfile;
         sessionToken?: string;
+        sessionExpiresAt?: string;
+        sessionDurationMs?: number;
+        serverNow?: string;
       }>('/auth/signup', {
         method: 'POST',
         body: {
@@ -241,7 +229,11 @@ export const AuthView: React.FC<AuthViewProps> = ({
       });
       setStatusMessage('Preparing your command center...');
       setSessionToken(res.sessionToken || null);
-      onAuthenticated(res.user, res.sessionToken || null, destination);
+      onAuthenticated(res.user, res.sessionToken || null, destination, {
+        sessionExpiresAt: res.sessionExpiresAt,
+        sessionDurationMs: res.sessionDurationMs,
+        serverNow: res.serverNow,
+      });
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Account registration failed. Please try again.');
       setStatusMessage(null);
@@ -418,7 +410,39 @@ export const AuthView: React.FC<AuthViewProps> = ({
             </div>
           )}
 
-          {/* Provider / Validation Error Alert with Retry Action */}
+          {/* Safe Pre-Initialization Firebase Config Diagnostics (never exposes full API keys) */}
+          {!firebaseConfigReady && (mode === 'login' || mode === 'signup' || mode === 'auth-callback') && (
+            <div
+              role="alert"
+              className="p-3.5 rounded-xl border border-[#FFB547]/40 bg-[#FFB547]/10 text-xs text-[#FFD084] space-y-2 leading-relaxed"
+            >
+              <div className="flex items-start gap-2.5">
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-[#FFB547]" />
+                <div className="space-y-1">
+                  <div className="font-semibold text-[#FFE0A3]">
+                    Google Sign-In unavailable — Firebase configuration check failed
+                  </div>
+                  <div className="font-mono text-[11px] text-[#FFD084]/90 space-y-0.5">
+                    <div>Firebase configuration status: invalid ({firebaseConfigDiagnostics.source})</div>
+                    <div>
+                      Firebase project ID: {firebaseConfigDiagnostics.projectIdStatus}
+                      {firebaseConfigDiagnostics.projectIdLabel
+                        ? ` (${firebaseConfigDiagnostics.projectIdLabel})`
+                        : ''}
+                    </div>
+                    <div>Firebase API key: {firebaseConfigDiagnostics.apiKeyStatus}</div>
+                  </div>
+                  {firebaseConfigDiagnostics.issues[0] && (
+                    <p className="text-[11px] text-[#FFE5B4] pt-0.5">
+                      {firebaseConfigDiagnostics.issues[0]} Email &amp; password sign-in remains active below.
+                    </p>
+                  )}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* Provider / Validation Error Alert with Retry Action (shown only when retryable) */}
           {activeError && (
             <div
               role="alert"
@@ -428,17 +452,20 @@ export const AuthView: React.FC<AuthViewProps> = ({
                 <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-[#FF5C70]" />
                 <span>{activeError}</span>
               </div>
-              {(mode === 'login' || mode === 'signup') && !embeddedInIframe && (
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={handleGoogleSignIn}
-                  className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-white hover:text-[#CBD5E1] underline underline-offset-2"
-                >
-                  <RefreshCw className="w-3 h-3" />
-                  <span>Retry Google Sign-In</span>
-                </button>
-              )}
+              {(mode === 'login' || mode === 'signup') &&
+                !embeddedInIframe &&
+                firebaseConfigReady &&
+                (error ? true : externalErrorRetryable) && (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={handleGoogleRedirectSignIn}
+                    className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-white hover:text-[#CBD5E1] underline underline-offset-2"
+                  >
+                    <RefreshCw className="w-3 h-3" />
+                    <span>Retry Google Sign-In</span>
+                  </button>
+                )}
             </div>
           )}
 
@@ -466,8 +493,8 @@ export const AuthView: React.FC<AuthViewProps> = ({
             <div className="space-y-3 pt-1">
               <button
                 type="button"
-                disabled={busy}
-                onClick={handleGoogleSignIn}
+                disabled={busy || !firebaseConfigReady}
+                onClick={handleGoogleRedirectSignIn}
                 className="w-full h-11 px-4 rounded-[10px] border border-white/15 bg-[#111A2A] hover:bg-[#172338] disabled:opacity-60 text-sm font-medium text-[#F7F9FF] inline-flex items-center justify-center gap-2.5 transition-colors"
               >
                 <RefreshCw className="w-4 h-4 text-[#7185FF]" />
@@ -484,15 +511,15 @@ export const AuthView: React.FC<AuthViewProps> = ({
             </div>
           )}
 
-          {/* Google Sign-In Button for Login & Signup */}
+          {/* Google Redirect Sign-In Button for Login & Signup */}
           {(mode === 'login' || mode === 'signup') && (
             <div className="space-y-4">
               <button
                 type="button"
-                disabled={busy}
-                onClick={handleGoogleSignIn}
+                disabled={busy || !firebaseConfigReady}
+                onClick={handleGoogleRedirectSignIn}
                 aria-busy={googleLoading}
-                className="w-full h-11 px-4 rounded-[10px] border border-white/15 bg-[#111A2A] hover:bg-[#172338] disabled:opacity-60 text-sm font-medium text-[#F7F9FF] inline-flex items-center justify-center gap-3 transition-colors cursor-pointer disabled:cursor-not-allowed"
+                className="w-full h-11 px-4 rounded-[10px] border border-white/15 bg-[#111A2A] hover:bg-[#172338] disabled:opacity-50 text-sm font-medium text-[#F7F9FF] inline-flex items-center justify-center gap-3 transition-colors cursor-pointer disabled:cursor-not-allowed"
               >
                 {googleLoading ? (
                   <Loader2 className="w-4 h-4 animate-spin text-[#7185FF]" />
@@ -517,11 +544,13 @@ export const AuthView: React.FC<AuthViewProps> = ({
                   </svg>
                 )}
                 <span>
-                  {googleLoading
-                    ? 'Connecting to Google...'
-                    : mode === 'signup'
-                      ? 'Continue with Google'
-                      : 'Sign in with Google'}
+                  {!firebaseConfigReady
+                    ? 'Google Sign-In Unavailable (Check Firebase Config)'
+                    : googleLoading
+                      ? 'Redirecting to Google...'
+                      : mode === 'signup'
+                        ? 'Continue with Google'
+                        : 'Sign in with Google'}
                 </span>
               </button>
 

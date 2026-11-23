@@ -6,7 +6,7 @@
     },
     {
       "source": "/__/firebase/init.json",
-      "destination": "https://project-12892c18-2e62-40f0-9af.firebaseapp.com/__/firebase/init.json"
+      "destination": "/api"
     },
     {
       "source": "/api/(.*)",

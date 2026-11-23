@@ -51,19 +51,26 @@ import {
 } from './lib/authRoutes';
 import { OfflineSyncPanel } from './components/OfflineSyncPanel';
 import { PWAInstallButton } from './components/PWAInstallButton';
+import { SessionTimerIndicator } from './components/SessionTimerIndicator';
 import { BrandMark } from './components/ui/BrandMark';
 import { DashboardSkeleton } from './components/ui/DesignPrimitives';
 import {
   auth,
+  classifyFirebaseAuthError,
+  classifyMissingRedirectResult,
   clearGoogleRedirectPending,
-  consumeGoogleRedirectResult,
+  logSafeAuthDiagnostic,
   mapFirebaseAuthError,
   readGoogleRedirectPending,
+  refreshFirebaseIdTokenSilently,
+  resolveGoogleRedirectOnce,
   signInWithGoogleWorkspace,
   signOutGoogle,
   subscribeWorkspaceToken,
   syncFirestoreUserProfile,
   testFirestoreConnection,
+  waitForFirebaseAuthUser,
+  type ClassifiedAuthError,
 } from './lib/firebase';
 import type {
   AlertRecord,
@@ -87,7 +94,7 @@ import { AIIntelligenceView } from './components/views/AIIntelligenceView';
 import { AgentCenterView } from './components/views/AgentCenterView';
 import { AllocationView } from './components/views/AllocationView';
 import { AnalyticsView } from './components/views/AnalyticsView';
-import { AuthView } from './components/views/AuthView';
+import { AuthView, type SessionTimingMeta } from './components/views/AuthView';
 import { EmergencyMapView } from './components/views/EmergencyMapView';
 import { IncidentsView } from './components/views/IncidentsView';
 import { LandingView } from './components/views/LandingView';
@@ -132,8 +139,9 @@ const NAV_ITEMS: NavItem[] = [
 ];
 
 const AUTH_BROADCAST_CHANNEL = 'resqflow-auth-bus';
+const DEFAULT_SESSION_DURATION_MS = 24 * 60 * 60 * 1000;
 
-function broadcastAuthChange(type: 'SIGNED_IN' | 'SIGNED_OUT' | 'ROLE_UPDATED') {
+function broadcastAuthChange(type: 'SIGNED_IN' | 'SIGNED_OUT' | 'ROLE_UPDATED' | 'SESSION_REFRESHED') {
   try {
     if (typeof BroadcastChannel !== 'undefined') {
       const ch = new BroadcastChannel(AUTH_BROADCAST_CHANNEL);
@@ -161,16 +169,22 @@ export default function App() {
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [initialLoading, setInitialLoading] = useState(true);
 
-  // Authoritative Auth & Session State
+  // Authoritative Auth & Session State Machine:
+  // INITIALIZING | REDIRECT_PENDING | AUTHENTICATED | UNAUTHENTICATED | AUTH_ERROR
   const [authUser, setAuthUser] = useState<AuthUserProfile | null>(null);
-  const [authLoading, setAuthLoading] = useState<boolean>(true);
-  const [completingGoogleRedirect, setCompletingGoogleRedirect] = useState<boolean>(() =>
-    Boolean(readGoogleRedirectPending())
-  );
-  const [redirectAuthError, setRedirectAuthError] = useState<string | null>(null);
+  const [sessionExpiresAt, setSessionExpiresAt] = useState<string | null>(null);
+  const [sessionDurationMs, setSessionDurationMs] = useState<number>(DEFAULT_SESSION_DURATION_MS);
+  const [serverClockOffsetMs, setServerClockOffsetMs] = useState<number>(0);
+  const [authState, setAuthState] = useState<
+    'INITIALIZING' | 'REDIRECT_PENDING' | 'AUTHENTICATED' | 'UNAUTHENTICATED' | 'AUTH_ERROR'
+  >(() => (readGoogleRedirectPending() || parseAppRoute().kind === 'auth-callback' ? 'REDIRECT_PENDING' : 'INITIALIZING'));
+  const [redirectAuthError, setRedirectAuthError] = useState<ClassifiedAuthError | null>(null);
   const [sessionNotice, setSessionNotice] = useState<string | null>(null);
   const [authError, setAuthError] = useState<string | null>(null);
   const explicitSignOutRef = useRef<boolean>(false);
+  const bootstrapStartedRef = useRef<boolean>(false);
+
+  const authLoading = authState === 'INITIALIZING' || authState === 'REDIRECT_PENDING';
 
   // Firebase User & Workspace OAuth Token State
   const [fbUser, setFbUser] = useState<User | null>(null);
@@ -280,25 +294,73 @@ export default function App() {
     return () => window.removeEventListener('gmp-quota-exceeded', handler);
   }, []);
 
-  // Restore server session cleanly on mount and whenever another tab changes auth state
-  const verifyServerSession = useCallback(async (): Promise<AuthUserProfile | null> => {
-    try {
-      const res = await apiRequest<{ authenticated: boolean; user: AuthUserProfile | null }>('/auth/session');
-      if (res.authenticated && res.user) {
-        setAuthUser(res.user);
-        return res.user;
+  const applySessionTiming = useCallback((meta?: SessionTimingMeta | null) => {
+    if (!meta) return;
+    if (typeof meta.sessionExpiresAt === 'string' && meta.sessionExpiresAt) {
+      setSessionExpiresAt(meta.sessionExpiresAt);
+    }
+    if (typeof meta.sessionDurationMs === 'number' && meta.sessionDurationMs > 0) {
+      setSessionDurationMs(meta.sessionDurationMs);
+    }
+    if (typeof meta.serverNow === 'string' && meta.serverNow) {
+      const parsedServerNow = Date.parse(meta.serverNow);
+      if (Number.isFinite(parsedServerNow)) {
+        setServerClockOffsetMs(parsedServerNow - Date.now());
       }
-      setAuthUser(null);
-      return null;
-    } catch {
-      setAuthUser(null);
-      return null;
     }
   }, []);
 
+  // Restore server session cleanly on mount and whenever another tab changes auth state
+  const verifyServerSession = useCallback(async (): Promise<AuthUserProfile | null> => {
+    try {
+      const res = await apiRequest<{
+        authenticated: boolean;
+        user: AuthUserProfile | null;
+        sessionExpiresAt?: string;
+        sessionDurationMs?: number;
+        serverNow?: string;
+      }>('/auth/session');
+      if (res.authenticated && res.user) {
+        setAuthUser(res.user);
+        setAuthState('AUTHENTICATED');
+        applySessionTiming({
+          sessionExpiresAt: res.sessionExpiresAt,
+          sessionDurationMs: res.sessionDurationMs,
+          serverNow: res.serverNow,
+        });
+        return res.user;
+      }
+      setAuthUser(null);
+      setSessionExpiresAt(null);
+      return null;
+    } catch {
+      setAuthUser(null);
+      setSessionExpiresAt(null);
+      return null;
+    }
+  }, [applySessionTiming]);
+
+  const handleSessionExpired = useCallback(() => {
+    setSessionToken(null);
+    setAuthUser(null);
+    setSessionExpiresAt(null);
+    setAuthState('UNAUTHENTICATED');
+    clearOperationalSnapshots();
+    setSessionNotice('Your session has expired. Please sign in again to continue.');
+    const currentRoute = parseAppRoute();
+    if (currentRoute.kind === 'dashboard') {
+      navigateTo(buildLoginUrl(currentRoute.rawPath), { replace: true });
+    }
+  }, [clearOperationalSnapshots]);
+
+  useEffect(() => {
+    if (fbUser) {
+      testFirestoreConnection().catch(() => {});
+    }
+  }, [fbUser]);
+
   useEffect(() => {
     let active = true;
-    testFirestoreConnection().catch(() => {});
 
     const exchangeFirebaseUser = async (
       firebaseUser: User,
@@ -309,6 +371,9 @@ export default function App() {
         authenticated: boolean;
         user: AuthUserProfile;
         sessionToken?: string;
+        sessionExpiresAt?: string;
+        sessionDurationMs?: number;
+        serverNow?: string;
       }>('/auth/firebase-exchange', {
         method: 'POST',
         body: { idToken },
@@ -318,6 +383,12 @@ export default function App() {
       if (!active) return false;
       setSessionToken(exchanged.sessionToken || null);
       setAuthUser(exchanged.user);
+      setAuthState('AUTHENTICATED');
+      applySessionTiming({
+        sessionExpiresAt: exchanged.sessionExpiresAt,
+        sessionDurationMs: exchanged.sessionDurationMs,
+        serverNow: exchanged.serverNow,
+      });
       setRedirectAuthError(null);
       setSessionNotice(null);
       broadcastAuthChange('SIGNED_IN');
@@ -328,41 +399,67 @@ export default function App() {
     };
 
     const bootstrapAuth = async () => {
+      if (bootstrapStartedRef.current) return;
+      bootstrapStartedRef.current = true;
+
       const pendingRedirect = readGoogleRedirectPending();
       const currentRoute = parseAppRoute();
       const fallbackNext = pendingRedirect?.next || currentRoute.next || '/dashboard';
 
+      if (pendingRedirect || currentRoute.kind === 'auth-callback') {
+        setAuthState('REDIRECT_PENDING');
+      } else {
+        setAuthState('INITIALIZING');
+      }
+
       try {
-        // 1. Always resolve any pending Google OAuth redirect callback first
-        const redirectOutcome = await consumeGoogleRedirectResult();
+        // 1. Process Firebase OAuth redirect callback strictly once per page load
+        const redirectOutcome = await resolveGoogleRedirectOnce();
         if (!active) return;
 
         if (redirectOutcome.status === 'success') {
           clearGoogleRedirectPending();
           try {
-            await exchangeFirebaseUser(redirectOutcome.user, redirectOutcome.idToken, fallbackNext);
+            const ok = await exchangeFirebaseUser(redirectOutcome.user, redirectOutcome.idToken, fallbackNext);
+            if (ok) return;
           } catch (err) {
             if (active) {
-              setRedirectAuthError(
-                err instanceof Error
-                  ? err.message
-                  : 'Google sign-in succeeded, but creating your RESQFLOW AI session failed. Please try again.'
-              );
+              const classified: ClassifiedAuthError = {
+                category: 'redirect_processing_failed',
+                code: 'auth/session-exchange-failed',
+                message:
+                  err instanceof Error
+                    ? err.message
+                    : 'Google sign-in succeeded, but creating your RESQFLOW AI session failed. Please try again.',
+                retryable: true,
+              };
+              logSafeAuthDiagnostic('session_exchange_failed', classified.code);
+              setRedirectAuthError(classified);
+              setAuthState('AUTH_ERROR');
             }
+            return;
           }
-          return;
         }
 
         if (redirectOutcome.status === 'error') {
           clearGoogleRedirectPending();
+          // Preserve an already-valid server session if one exists; otherwise transition to AUTH_ERROR
+          const existingSession = await verifyServerSession();
+          if (!active) return;
+          if (existingSession) {
+            setAuthState('AUTHENTICATED');
+            return;
+          }
           setRedirectAuthError(redirectOutcome.error);
+          setAuthState('AUTH_ERROR');
           return;
         }
 
-        // 2. Restore existing HttpOnly server session
+        // 2. Restore existing HttpOnly server session (null redirect result is normal when no redirect was pending)
         const restored = await verifyServerSession();
         if (!active) return;
         if (restored) {
+          setAuthState('AUTHENTICATED');
           if (pendingRedirect) {
             clearGoogleRedirectPending();
             navigateTo(sanitizeReturnPath(pendingRedirect.next, '/dashboard'), { replace: true });
@@ -370,51 +467,66 @@ export default function App() {
           return;
         }
 
-        // 3. Wait for Firebase persisted auth state (handles Safari/Chrome redirect where currentUser populates directly)
-        try {
-          await auth.authStateReady();
-        } catch {
-          // ignore
-        }
+        // 3. Coordinate with authStateReady() + onAuthStateChanged settlement without racing getRedirectResult
+        const hydratedUser = await waitForFirebaseAuthUser(pendingRedirect ? 1500 : 0);
         if (!active) return;
 
-        if (auth.currentUser && !explicitSignOutRef.current) {
+        if (hydratedUser && !explicitSignOutRef.current) {
           try {
-            const idToken = await auth.currentUser.getIdToken();
+            const idToken = await hydratedUser.getIdToken();
             const ok = await exchangeFirebaseUser(
-              auth.currentUser,
+              hydratedUser,
               idToken,
               pendingRedirect ? pendingRedirect.next : null
             );
             clearGoogleRedirectPending();
-            if (ok) return;
+            if (ok) {
+              logSafeAuthDiagnostic('recovered_via_auth_state_ready');
+              return;
+            }
           } catch (err) {
             if (pendingRedirect && active) {
-              setRedirectAuthError(mapFirebaseAuthError(err));
+              const classified = classifyFirebaseAuthError(err);
+              logSafeAuthDiagnostic(`auth_state_exchange_failed:${classified.category}`, classified.code);
+              clearGoogleRedirectPending();
+              setRedirectAuthError(classified);
+              setAuthState('AUTH_ERROR');
+              return;
             }
           }
         }
 
-        // 4. User returned from a Google redirect attempt but no credential materialized (cancelled or browser blocked cross-site storage)
+        // 4. Only surface a redirect recovery failure if a redirect was actually pending
         if (pendingRedirect && active) {
           clearGoogleRedirectPending();
-          setRedirectAuthError(
-            'Google Sign-In did not complete after returning from Google. This happens if sign-in was cancelled or if your browser blocked third-party redirect storage. Click "Sign in with Google" to retry, or sign in with email and password.'
-          );
+          const classified = classifyMissingRedirectResult();
+          logSafeAuthDiagnostic(`redirect_missing:${classified.category}`, classified.code);
+          setRedirectAuthError(classified);
+          setAuthState('AUTH_ERROR');
+          return;
         }
-      } finally {
+
+        // 5. Normal unauthenticated visit (null redirect result is NOT an error)
         if (active) {
-          setCompletingGoogleRedirect(false);
-          setAuthLoading(false);
+          setAuthState('UNAUTHENTICATED');
+        }
+      } catch (err) {
+        if (active) {
+          const classified = classifyFirebaseAuthError(err);
+          logSafeAuthDiagnostic(`bootstrap_unexpected:${classified.category}`, classified.code);
+          setRedirectAuthError(classified);
+          setAuthState('AUTH_ERROR');
         }
       }
     };
 
     void bootstrapAuth();
 
-    const unsubAuth = onAuthStateChanged(auth, (u) => {
-      setFbUser(u);
-    });
+    const unsubAuth = auth
+      ? onAuthStateChanged(auth, (u) => {
+          setFbUser(u);
+        })
+      : () => {};
     const unsubToken = subscribeWorkspaceToken((tok) => {
       setHasWorkspaceToken(Boolean(tok));
     });
@@ -428,9 +540,15 @@ export default function App() {
           if (evt.data?.type === 'SIGNED_OUT') {
             setSessionToken(null);
             setAuthUser(null);
+            setSessionExpiresAt(null);
+            setAuthState('UNAUTHENTICATED');
             clearOperationalSnapshots();
             setSessionNotice('You were signed out in another tab.');
-          } else if (evt.data?.type === 'SIGNED_IN' || evt.data?.type === 'ROLE_UPDATED') {
+          } else if (
+            evt.data?.type === 'SIGNED_IN' ||
+            evt.data?.type === 'ROLE_UPDATED' ||
+            evt.data?.type === 'SESSION_REFRESHED'
+          ) {
             void verifyServerSession();
           }
         };
@@ -438,18 +556,6 @@ export default function App() {
     } catch {
       // ignore
     }
-
-    // Handle 401 session expiration from operational API calls gracefully
-    const handleSessionExpired = () => {
-      setSessionToken(null);
-      setAuthUser(null);
-      clearOperationalSnapshots();
-      setSessionNotice('Your session has expired. Please sign in again to continue.');
-      const currentRoute = parseAppRoute();
-      if (currentRoute.kind === 'dashboard') {
-        navigateTo(buildLoginUrl(currentRoute.rawPath), { replace: true });
-      }
-    };
 
     window.addEventListener('resqflow-session-expired', handleSessionExpired);
 
@@ -464,7 +570,7 @@ export default function App() {
         // ignore
       }
     };
-  }, [verifyServerSession, clearOperationalSnapshots]);
+  }, [verifyServerSession, applySessionTiming, clearOperationalSnapshots, handleSessionExpired]);
 
   // Keep client actor context mirrored strictly for offline optimistic UI metadata
   useEffect(() => {
@@ -631,12 +737,15 @@ export default function App() {
 
   // Handle successful login/signup/Google auth completion
   const handleAuthenticated = useCallback(
-    (user: AuthUserProfile, token: string | null, destination: string) => {
+    (user: AuthUserProfile, token: string | null, destination: string, sessionMeta?: SessionTimingMeta) => {
       explicitSignOutRef.current = false;
       if (token) {
         setSessionToken(token);
       }
       setAuthUser(user);
+      setAuthState('AUTHENTICATED');
+      applySessionTiming(sessionMeta);
+      setRedirectAuthError(null);
       setSessionNotice(null);
       setAuthError(null);
       broadcastAuthChange('SIGNED_IN');
@@ -645,8 +754,32 @@ export default function App() {
         window.scrollTo({ top: 0 });
       }
     },
-    []
+    [applySessionTiming]
   );
+
+  // Explicitly extend active server session (+24h) and refresh Firebase token if linked
+  const handleRefreshSession = useCallback(async () => {
+    await refreshFirebaseIdTokenSilently();
+    const res = await apiRequest<{
+      ok: boolean;
+      authenticated: boolean;
+      user: AuthUserProfile;
+      sessionExpiresAt?: string;
+      sessionDurationMs?: number;
+      serverNow?: string;
+    }>('/auth/refresh', {
+      method: 'POST',
+    });
+    if (res.user) {
+      setAuthUser(res.user);
+    }
+    applySessionTiming({
+      sessionExpiresAt: res.sessionExpiresAt,
+      sessionDurationMs: res.sessionDurationMs,
+      serverNow: res.serverNow,
+    });
+    broadcastAuthChange('SESSION_REFRESHED');
+  }, [applySessionTiming]);
 
   // Clean full logout: revoke server session, clear cookie, sign out Firebase, clear local state
   const handleSignOut = useCallback(async () => {
@@ -659,6 +792,9 @@ export default function App() {
     await signOutGoogle();
     setSessionToken(null);
     setAuthUser(null);
+    setSessionExpiresAt(null);
+    setAuthState('UNAUTHENTICATED');
+    setRedirectAuthError(null);
     setAuthError(null);
     setSessionNotice(null);
     clearOperationalSnapshots();
@@ -676,6 +812,9 @@ export default function App() {
           authenticated: boolean;
           user: AuthUserProfile;
           sessionToken?: string;
+          sessionExpiresAt?: string;
+          sessionDurationMs?: number;
+          serverNow?: string;
         }>('/auth/firebase-exchange', {
           method: 'POST',
           body: { idToken },
@@ -683,12 +822,18 @@ export default function App() {
         await syncFirestoreUserProfile(user, res.user.role);
         setSessionToken(res.sessionToken || null);
         setAuthUser(res.user);
+        setAuthState('AUTHENTICATED');
+        applySessionTiming({
+          sessionExpiresAt: res.sessionExpiresAt,
+          sessionDurationMs: res.sessionDurationMs,
+          serverNow: res.serverNow,
+        });
         broadcastAuthChange('SIGNED_IN');
       }
     } catch (err) {
       setAuthError(mapFirebaseAuthError(err));
     }
-  }, [authUser]);
+  }, [authUser, applySessionTiming]);
 
   // Server-enforced role perspective switching (Super Admin only)
   const handleChangeRole = useCallback(async (nextRole: UserRole) => {
@@ -798,7 +943,7 @@ export default function App() {
           <div className="flex items-center gap-2.5 text-sm font-medium text-[#CBD5E1]">
             <Loader2 className="w-4 h-4 animate-spin text-[#7185FF]" />
             <span>
-              {completingGoogleRedirect || route.kind === 'auth-callback'
+              {authState === 'REDIRECT_PENDING' || route.kind === 'auth-callback'
                 ? 'Completing Google authentication...'
                 : 'Verifying your secure session...'}
             </span>
@@ -835,9 +980,15 @@ export default function App() {
         nextPath={route.next}
         resetToken={route.resetToken}
         sessionNotice={sessionNotice}
-        externalError={redirectAuthError}
+        externalError={redirectAuthError?.message || null}
+        externalErrorRetryable={redirectAuthError ? redirectAuthError.retryable : true}
         onClearSessionNotice={() => setSessionNotice(null)}
-        onClearExternalError={() => setRedirectAuthError(null)}
+        onClearExternalError={() => {
+          setRedirectAuthError(null);
+          if (authState === 'AUTH_ERROR') {
+            setAuthState('UNAUTHENTICATED');
+          }
+        }}
         onAuthenticated={handleAuthenticated}
       />
     );
@@ -1222,6 +1373,16 @@ export default function App() {
                   </span>
                 )}
               </button>
+
+              <SessionTimerIndicator
+                expiresAt={sessionExpiresAt}
+                totalDurationMs={sessionDurationMs}
+                clockOffsetMs={serverClockOffsetMs}
+                userEmail={authUser.email}
+                onRefreshSession={handleRefreshSession}
+                onSessionExpired={handleSessionExpired}
+                onSignOut={() => void handleSignOut()}
+              />
 
               <div className="flex items-center gap-2 pl-2 border-l border-[var(--rf-border-default)]">
                 <div className="hidden md:block text-right">

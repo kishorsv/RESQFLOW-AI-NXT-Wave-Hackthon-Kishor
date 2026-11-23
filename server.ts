@@ -139,6 +139,7 @@ import {
 import {
   createAuthRouter,
   getFirebaseProjectId,
+  getPublicFirebaseWebConfig,
   resolveSessionFromRawUpgrade,
   verifyCsrfForCookieAuth,
 } from './server/auth.ts';
@@ -169,31 +170,85 @@ const app = express();
 app.set('trust proxy', 1);
 
 // Same-origin Firebase Auth redirect handler proxy (Firebase Redirect Best Practices Option 3)
-// Strictly forwards ONLY /__/auth/* and /__/firebase/init.json to this project's firebaseapp.com host
+// Transparently forwards ONLY /__/auth/* to this project's firebaseapp.com host and serves /__/firebase/init.json directly.
+function readRawRequestBody(req: express.Request): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    const MAX_BYTES = 1024 * 1024; // 1MB cap for OAuth callback payloads
+    req.on('data', (chunk: Buffer | string) => {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      total += buf.length;
+      if (total > MAX_BYTES) {
+        reject(new Error('Payload too large'));
+        return;
+      }
+      chunks.push(buf);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks)));
+    req.on('error', reject);
+  });
+}
+
 const firebaseAuthProxyHandler: express.RequestHandler = async (req, res) => {
   const projectId = getFirebaseProjectId();
-  if (!projectId || !/^[a-z0-9-]+$/i.test(projectId)) {
+  if (!projectId || !/^[a-z][a-z0-9-]{4,28}[a-z0-9]$/.test(projectId)) {
     return res.status(503).send('Firebase project ID is not configured.');
   }
   const targetHost = `${projectId}.firebaseapp.com`;
   const targetUrl = `https://${targetHost}${req.originalUrl}`;
+  const method = req.method.toUpperCase();
+
   try {
+    const forwardHeaders: Record<string, string> = {
+      accept: String(req.header('accept') || '*/*'),
+      'user-agent': String(req.header('user-agent') || 'resqflow-auth-proxy'),
+    };
+    const acceptLang = req.header('accept-language');
+    if (acceptLang) forwardHeaders['accept-language'] = String(acceptLang);
+    const cookieHdr = req.header('cookie');
+    if (cookieHdr) forwardHeaders.cookie = String(cookieHdr);
+    const contentType = req.header('content-type');
+    if (contentType) forwardHeaders['content-type'] = String(contentType);
+
+    let body: ArrayBuffer | undefined;
+    if (method !== 'GET' && method !== 'HEAD') {
+      const rawBuf = await readRawRequestBody(req);
+      if (rawBuf.length > 0) {
+        body = rawBuf.buffer.slice(rawBuf.byteOffset, rawBuf.byteOffset + rawBuf.byteLength) as ArrayBuffer;
+      }
+    }
+
     const upstream = await fetch(targetUrl, {
-      method: req.method,
+      method,
       redirect: 'manual',
-      headers: {
-        accept: String(req.header('accept') || '*/*'),
-        'user-agent': String(req.header('user-agent') || 'resqflow-auth-proxy'),
-      },
+      headers: forwardHeaders,
+      body,
     });
+
     res.status(upstream.status);
+    const setCookies =
+      typeof (upstream.headers as Headers & { getSetCookie?: () => string[] }).getSetCookie === 'function'
+        ? (upstream.headers as Headers & { getSetCookie: () => string[] }).getSetCookie()
+        : [];
+    if (setCookies.length > 0) {
+      res.setHeader('Set-Cookie', setCookies);
+    }
+
     upstream.headers.forEach((value, key) => {
       const lower = key.toLowerCase();
-      if (lower === 'content-encoding' || lower === 'transfer-encoding' || lower === 'content-length') {
+      if (
+        lower === 'content-encoding' ||
+        lower === 'transfer-encoding' ||
+        lower === 'content-length' ||
+        lower === 'connection' ||
+        lower === 'set-cookie'
+      ) {
         return;
       }
       res.setHeader(key, value);
     });
+
     const buf = Buffer.from(await upstream.arrayBuffer());
     return res.send(buf);
   } catch {
@@ -202,7 +257,18 @@ const firebaseAuthProxyHandler: express.RequestHandler = async (req, res) => {
 };
 
 app.all('/__/auth/*', firebaseAuthProxyHandler);
-app.get('/__/firebase/init.json', firebaseAuthProxyHandler);
+
+app.get('/__/firebase/init.json', (req, res) => {
+  const fwdHost = String(req.header('x-forwarded-host') || req.header('host') || '')
+    .split(',')[0]
+    .trim();
+  const cfg = getPublicFirebaseWebConfig(fwdHost);
+  if (!cfg) {
+    return res.status(503).json({ error: 'Firebase configuration is unavailable.' });
+  }
+  res.setHeader('Cache-Control', 'public, max-age=300');
+  return res.status(200).json(cfg);
+});
 
 app.use(express.json({ limit: '50mb' }));
 app.use(rateLimit(360));

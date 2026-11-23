@@ -35270,6 +35270,90 @@
   ],
   "auditLogs": [
     {
+      "id": "cdbe1d72-c396-4a20-9f0b-1df779631d68",
+      "timestamp": "2026-11-23T10:19:37.238Z",
+      "actor": "Verify Redirect Operator",
+      "role": "field_responder",
+      "orgId": "org-central-cmd",
+      "action": "auth.logout",
+      "entityType": "user",
+      "entityId": "5a3017b6-3b2e-4535-86ad-354c42f5877a",
+      "summary": "Signed out and revoked server session.",
+      "mode": "operational"
+    },
+    {
+      "id": "0694be36-ac41-4f6e-9692-a295fccfd35f",
+      "timestamp": "2026-11-23T10:19:37.209Z",
+      "actor": "Verify Redirect Operator",
+      "role": "field_responder",
+      "orgId": "org-central-cmd",
+      "action": "auth.login",
+      "entityType": "user",
+      "entityId": "5a3017b6-3b2e-4535-86ad-354c42f5877a",
+      "summary": "Signed in via email/password.",
+      "mode": "operational"
+    },
+    {
+      "id": "ee0aaa52-dfc9-443d-a9e1-5ed577a589c7",
+      "timestamp": "2026-11-23T10:19:37.110Z",
+      "actor": "Verify Redirect Operator",
+      "role": "field_responder",
+      "orgId": "org-central-cmd",
+      "action": "auth.logout",
+      "entityType": "user",
+      "entityId": "5a3017b6-3b2e-4535-86ad-354c42f5877a",
+      "summary": "Signed out and revoked server session.",
+      "mode": "operational"
+    },
+    {
+      "id": "7893a8b1-8df6-41ee-8283-e304de46b4d7",
+      "timestamp": "2026-11-23T10:19:37.076Z",
+      "actor": "Verify Redirect Operator",
+      "role": "field_responder",
+      "orgId": "org-central-cmd",
+      "action": "auth.session_refreshed",
+      "entityType": "user",
+      "entityId": "5a3017b6-3b2e-4535-86ad-354c42f5877a",
+      "summary": "Refreshed active authentication session (+24h).",
+      "mode": "operational"
+    },
+    {
+      "id": "cf0fbe06-6561-45f5-826f-025e546cb93f",
+      "timestamp": "2026-11-23T10:19:37.031Z",
+      "actor": "Verify Redirect Operator",
+      "role": "field_responder",
+      "orgId": "org-central-cmd",
+      "action": "auth.signup",
+      "entityType": "user",
+      "entityId": "5a3017b6-3b2e-4535-86ad-354c42f5877a",
+      "summary": "Registered account (field_responder) via email/password.",
+      "mode": "operational"
+    },
+    {
+      "id": "a0ca187b-903f-4f49-99b4-8541fb73f4c6",
+      "timestamp": "2026-11-23T10:18:03.048Z",
+      "actor": "Verify Redirect Operator",
+      "role": "field_responder",
+      "orgId": "org-central-cmd",
+      "action": "auth.login",
+      "entityType": "user",
+      "entityId": "c65d43ef-39e5-4607-ba4a-2cd61a4f0809",
+      "summary": "Signed in via email/password.",
+      "mode": "operational"
+    },
+    {
+      "id": "7cabcf69-b100-4fec-926d-e2d7368720b5",
+      "timestamp": "2026-11-23T10:18:02.926Z",
+      "actor": "Verify Redirect Operator",
+      "role": "field_responder",
+      "orgId": "org-central-cmd",
+      "action": "auth.signup",
+      "entityType": "user",
+      "entityId": "c65d43ef-39e5-4607-ba4a-2cd61a4f0809",
+      "summary": "Registered account (field_responder) via email/password.",
+      "mode": "operational"
+    },
+    {
       "id": "483bc00f-e8db-4eba-9690-91e2c028325c",
       "timestamp": "2026-11-21T17:24:24.916Z",
       "actor": "E2E Commander",
@@ -35561,7 +35645,7 @@
       "name": "Firebase Firestore & Auth",
       "provider": "Firebase Enterprise Firestore",
       "status": "healthy",
-      "lastSuccessAt": "2026-11-21T18:40:50.380Z",
+      "lastSuccessAt": "2026-11-23T10:16:25.370Z",
       "lastError": null,
       "latencyMs": 18,
       "freshnessLimitSeconds": 60,
@@ -35572,7 +35656,7 @@
       "name": "RESQFLOW Real-Time Event Bus",
       "provider": "WebSocket Event Pipeline (/ws/events)",
       "status": "healthy",
-      "lastSuccessAt": "2026-11-21T18:40:50.380Z",
+      "lastSuccessAt": "2026-11-23T10:16:25.370Z",
       "lastError": null,
       "latencyMs": 4,
       "freshnessLimitSeconds": 30,
@@ -35683,6 +35767,25 @@
     }
   },
   "authUsers": [],
-  "authSessions": [],
+  "authSessions": [
+    {
+      "id": "fe945a25-2ff1-4680-a8ee-c0cfaa9de705",
+      "tokenHash": "c8aaf81dc26f6286f66c800dea524ec5039a669be12e5c967af78251b59a18e7",
+      "userId": "c65d43ef-39e5-4607-ba4a-2cd61a4f0809",
+      "createdAt": "2026-11-23T10:18:03.036Z",
+      "expiresAt": "2026-11-24T10:18:03.036Z",
+      "lastSeenAt": "2026-11-23T10:18:03.036Z",
+      "userAgent": "node"
+    },
+    {
+      "id": "3d564426-351c-4dc6-a89b-0a41f77e6e64",
+      "tokenHash": "19605bc56ae7e0b12f3aeeba14acc626b274bf9b9df7451078ef5c9ce1bd17ed",
+      "userId": "c65d43ef-39e5-4607-ba4a-2cd61a4f0809",
+      "createdAt": "2026-11-23T10:18:02.914Z",
+      "expiresAt": "2026-11-24T10:18:02.914Z",
+      "lastSeenAt": "2026-11-23T10:18:02.914Z",
+      "userAgent": "node"
+    }
+  ],
   "passwordResets": []
 }
