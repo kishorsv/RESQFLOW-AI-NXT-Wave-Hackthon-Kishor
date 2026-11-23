@@ -149,19 +149,25 @@ async function getGoogleSecureTokenCerts(forceRefresh = false): Promise<Record<s
     return cachedCerts;
   }
 
-  const resp = await fetch(GOOGLE_CERTS_URL);
-  if (!resp.ok) {
-    throw new Error(`Unable to fetch Google verification certificates (HTTP ${resp.status}).`);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 6000);
+  try {
+    const resp = await fetch(GOOGLE_CERTS_URL, { signal: controller.signal });
+    if (!resp.ok) {
+      throw new Error(`Unable to fetch Google verification certificates (HTTP ${resp.status}).`);
+    }
+
+    const certs = (await resp.json()) as Record<string, string>;
+    const cacheControl = resp.headers.get('cache-control') || '';
+    const maxAgeMatch = cacheControl.match(/max-age=(\d+)/i);
+    const maxAgeSec = maxAgeMatch ? Math.max(60, Number(maxAgeMatch[1])) : 3600;
+
+    cachedCerts = certs;
+    cachedCertsExpiresAt = now + maxAgeSec * 1000;
+    return cachedCerts;
+  } finally {
+    clearTimeout(timer);
   }
-
-  const certs = (await resp.json()) as Record<string, string>;
-  const cacheControl = resp.headers.get('cache-control') || '';
-  const maxAgeMatch = cacheControl.match(/max-age=(\d+)/i);
-  const maxAgeSec = maxAgeMatch ? Math.max(60, Number(maxAgeMatch[1])) : 3600;
-
-  cachedCerts = certs;
-  cachedCertsExpiresAt = now + maxAgeSec * 1000;
-  return cachedCerts;
 }
 
 function decodeBase64Url(segment: string): Buffer {
@@ -295,10 +301,36 @@ export function hashPassword(password: string): { hash: string; salt: string } {
   return { hash, salt };
 }
 
+export async function hashPasswordAsync(password: string): Promise<{ hash: string; salt: string }> {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = await new Promise<Buffer>((resolve, reject) => {
+    crypto.scrypt(password, salt, 64, (err, key) => (err ? reject(err) : resolve(key)));
+  });
+  return { hash: derived.toString('hex'), salt };
+}
+
 export function verifyPassword(password: string, storedHash: string | null, storedSalt: string | null): boolean {
   if (!storedHash || !storedSalt) return false;
   try {
     const derived = crypto.scryptSync(password, storedSalt, 64);
+    const expected = Buffer.from(storedHash, 'hex');
+    if (derived.length !== expected.length) return false;
+    return crypto.timingSafeEqual(derived, expected);
+  } catch {
+    return false;
+  }
+}
+
+export async function verifyPasswordAsync(
+  password: string,
+  storedHash: string | null,
+  storedSalt: string | null
+): Promise<boolean> {
+  if (!storedHash || !storedSalt) return false;
+  try {
+    const derived = await new Promise<Buffer>((resolve, reject) => {
+      crypto.scrypt(password, storedSalt, 64, (err, key) => (err ? reject(err) : resolve(key)));
+    });
     const expected = Buffer.from(storedHash, 'hex');
     if (derived.length !== expected.length) return false;
     return crypto.timingSafeEqual(derived, expected);
@@ -612,23 +644,49 @@ function findOrCreateGoogleUser(
   return { user: createdUser, created: true };
 }
 
-// Per-IP tighter rate limiter specifically for auth endpoints
+// Per-IP tighter rate limiter specifically for auth endpoints (memory-bounded)
+const MAX_AUTH_RATE_KEYS = 3000;
 const authRateHits = new Map<string, { count: number; resetAt: number }>();
+
+function pruneAuthRateHits(now: number) {
+  for (const [k, v] of authRateHits) {
+    if (now > v.resetAt) authRateHits.delete(k);
+  }
+  if (authRateHits.size > MAX_AUTH_RATE_KEYS) {
+    const excess = authRateHits.size - MAX_AUTH_RATE_KEYS;
+    let removed = 0;
+    for (const k of authRateHits.keys()) {
+      authRateHits.delete(k);
+      removed += 1;
+      if (removed >= excess) break;
+    }
+  }
+}
 
 function authRateLimit(maxPerMinute = 45) {
   return (req: Request, res: Response, next: NextFunction) => {
-    const key = `auth:${req.ip || 'local'}`;
+    const key = `auth:${req.path}:${req.ip || 'local'}`;
     const now = Date.now();
-    const entry = authRateHits.get(key);
-    if (!entry || now > entry.resetAt) {
-      authRateHits.set(key, { count: 1, resetAt: now + 60_000 });
-      return next();
+    if (authRateHits.size > 300 && Math.random() < 0.05) {
+      pruneAuthRateHits(now);
     }
-    entry.count += 1;
+    let entry = authRateHits.get(key);
+    if (!entry || now > entry.resetAt) {
+      entry = { count: 1, resetAt: now + 60_000 };
+      authRateHits.set(key, entry);
+    } else {
+      entry.count += 1;
+    }
+    const resetSec = Math.max(1, Math.ceil((entry.resetAt - now) / 1000));
+    res.setHeader('X-RateLimit-Limit', String(maxPerMinute));
+    res.setHeader('X-RateLimit-Remaining', String(Math.max(0, maxPerMinute - entry.count)));
+    res.setHeader('X-RateLimit-Reset', String(resetSec));
     if (entry.count > maxPerMinute) {
+      res.setHeader('Retry-After', String(resetSec));
       return res.status(429).json({
         error: 'Too many authentication attempts. Please wait a minute and try again.',
         code: 'RATE_LIMITED',
+        retryAfterSec: resetSec,
       });
     }
     return next();
@@ -759,7 +817,7 @@ export function createAuthRouter(): express.Router {
   });
 
   // POST /api/v1/auth/signup — Real email/password registration
-  router.post('/signup', authRateLimit(30), (req, res) => {
+  router.post('/signup', authRateLimit(30), async (req, res) => {
     const parsed = SignupSchema.safeParse(req.body);
     if (!parsed.success) {
       const firstErr = parsed.error.issues[0]?.message || 'Please check your registration details.';
@@ -784,7 +842,7 @@ export function createAuthRouter(): express.Router {
       ? parsed.data.role
       : 'field_responder';
 
-    const { hash, salt } = hashPassword(parsed.data.password);
+    const { hash, salt } = await hashPasswordAsync(parsed.data.password);
     const now = new Date().toISOString();
     const userId = uuidv4();
     const newUser: AuthUserRecord = {
@@ -833,7 +891,7 @@ export function createAuthRouter(): express.Router {
   });
 
   // POST /api/v1/auth/login — Real email/password login
-  router.post('/login', authRateLimit(35), (req, res) => {
+  router.post('/login', authRateLimit(35), async (req, res) => {
     const parsed = LoginSchema.safeParse(req.body);
     if (!parsed.success) {
       const firstErr = parsed.error.issues[0]?.message || 'Please enter a valid email and password.';
@@ -857,7 +915,7 @@ export function createAuthRouter(): express.Router {
       });
     }
 
-    const valid = verifyPassword(parsed.data.password, user.passwordHash, user.passwordSalt);
+    const valid = await verifyPasswordAsync(parsed.data.password, user.passwordHash, user.passwordSalt);
     if (!valid) {
       return res.status(401).json({
         error: 'Invalid email or password.',

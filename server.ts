@@ -143,7 +143,15 @@ import {
   resolveSessionFromRawUpgrade,
   verifyCsrfForCookieAuth,
 } from './server/auth.ts';
-import { attachActor, AuthedRequest, rateLimit, requireAuth, requirePermission } from './server/rbac.ts';
+import {
+  attachActor,
+  AuthedRequest,
+  getOverloadStats,
+  overloadGuard,
+  rateLimit,
+  requireAuth,
+  requirePermission,
+} from './server/rbac.ts';
 import { store } from './server/store.ts';
 
 const PORT = Number(process.env.PORT || 3000);
@@ -167,7 +175,47 @@ function csvEscape(val: unknown): string {
 }
 
 const app = express();
+app.disable('x-powered-by');
 app.set('trust proxy', 1);
+
+// Lightweight sliding-window API telemetry (bounded ring buffer, zero external overhead)
+const LATENCY_RING_SIZE = 300;
+const apiLatenciesMs: number[] = [];
+let totalApiRequests = 0;
+let totalApi5xx = 0;
+let totalApi4xx = 0;
+let isShuttingDown = false;
+
+function recordApiTelemetry(durationMs: number, statusCode: number) {
+  totalApiRequests += 1;
+  if (statusCode >= 500) totalApi5xx += 1;
+  else if (statusCode >= 400) totalApi4xx += 1;
+  apiLatenciesMs.push(durationMs);
+  if (apiLatenciesMs.length > LATENCY_RING_SIZE) {
+    apiLatenciesMs.shift();
+  }
+}
+
+function computeApiLatencyPercentiles() {
+  if (apiLatenciesMs.length === 0) return { p50Ms: 0, p95Ms: 0, p99Ms: 0, samples: 0 };
+  const sorted = [...apiLatenciesMs].sort((a, b) => a - b);
+  const at = (p: number) => Math.round(sorted[Math.min(sorted.length - 1, Math.floor((p / 100) * sorted.length))] * 10) / 10;
+  return { p50Ms: at(50), p95Ms: at(95), p99Ms: at(99), samples: sorted.length };
+}
+
+// Defensive HTTP security headers (iframe-compatible for AI Studio preview; never sets X-Frame-Options: DENY)
+app.use((req, res, next) => {
+  const reqId = String(req.header('x-request-id') || '').slice(0, 64) || uuidv4();
+  res.setHeader('X-Request-Id', reqId);
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(self), geolocation=(self)');
+  res.setHeader('X-DNS-Prefetch-Control', 'off');
+  if (req.secure || req.header('x-forwarded-proto') === 'https') {
+    res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+  }
+  next();
+});
 
 // Same-origin Firebase Auth redirect handler proxy (Firebase Redirect Best Practices Option 3)
 // Transparently forwards ONLY /__/auth/* to this project's firebaseapp.com host and serves /__/firebase/init.json directly.
@@ -270,21 +318,90 @@ app.get('/__/firebase/init.json', (req, res) => {
   return res.status(200).json(cfg);
 });
 
-app.use(express.json({ limit: '50mb' }));
-app.use(rateLimit(360));
-app.use(attachActor);
+// Scoped JSON body size limits: 50MB only for AI media/audio/video/image routes; 2MB everywhere else
+const largeMediaJsonParser = express.json({ limit: '50mb' });
+const standardJsonParser = express.json({ limit: '2mb' });
+app.use((req, res, next) => {
+  if (
+    req.path.startsWith('/api/v1/ai/media') ||
+    req.path.startsWith('/api/v1/ai/audio') ||
+    req.path.startsWith('/api/v1/ai/video') ||
+    req.path.startsWith('/api/v1/ai/image')
+  ) {
+    return largeMediaJsonParser(req, res, next);
+  }
+  return standardJsonParser(req, res, next);
+});
 
 const api = express.Router();
 
+// API telemetry, actor attachment, priority overload protection, and bounded rate limiting
+// Mounted strictly on /api/v1 so static frontend assets and homepage chunks are never throttled
+api.use((req, res, next) => {
+  const started = performance.now();
+  res.on('finish', () => {
+    const durationMs = Math.round((performance.now() - started) * 10) / 10;
+    recordApiTelemetry(durationMs, res.statusCode);
+    if (res.statusCode >= 500 || durationMs > 1000) {
+      console.warn(
+        JSON.stringify({
+          ts: new Date().toISOString(),
+          level: res.statusCode >= 500 ? 'error' : 'warn',
+          service: 'resqflow-api',
+          requestId: res.getHeader('X-Request-Id'),
+          method: req.method,
+          route: req.path,
+          status: res.statusCode,
+          durationMs,
+        })
+      );
+    }
+  });
+  next();
+});
+api.use(attachActor);
+api.use(overloadGuard);
+api.use(rateLimit(600));
+
 // ============================================================================
-// 0A. PUBLIC AUTHENTICATION & LIVENESS ROUTES
+// 0A. PUBLIC AUTHENTICATION & LIVENESS/READINESS ROUTES
 // ============================================================================
 
 api.use('/auth', createAuthRouter());
 
+function computeOverallHealthState(): 'HEALTHY' | 'DEGRADED' | 'UNAVAILABLE' {
+  if (isShuttingDown) return 'UNAVAILABLE';
+  const persist = store.getPersistenceStats();
+  if (persist.flushErrors > 3) return 'DEGRADED';
+  const degradedIntegrations = store.state.integrations.filter((i) => i.status === 'degraded');
+  if (degradedIntegrations.length > 0) return 'DEGRADED';
+  return 'HEALTHY';
+}
+
+api.get('/health/live', (_req, res) => {
+  res.status(isShuttingDown ? 503 : 200).json({
+    status: isShuttingDown ? 'UNAVAILABLE' : 'HEALTHY',
+    uptimeSec: Math.round((Date.now() - bootTime) / 1000),
+    timestamp: new Date().toISOString(),
+  });
+});
+
+api.get('/health/ready', (_req, res) => {
+  const healthState = computeOverallHealthState();
+  const ready = healthState !== 'UNAVAILABLE';
+  res.status(ready ? 200 : 503).json({
+    ready,
+    healthState,
+    uptimeSec: Math.round((Date.now() - bootTime) / 1000),
+    timestamp: new Date().toISOString(),
+  });
+});
+
 api.get('/health', (_req, res) => {
-  res.json({
-    status: 'ok',
+  const healthState = computeOverallHealthState();
+  res.status(healthState === 'UNAVAILABLE' ? 503 : 200).json({
+    status: healthState === 'UNAVAILABLE' ? 'unavailable' : 'ok',
+    healthState,
     service: 'resqflow-ai',
     uptimeSec: Math.round((Date.now() - bootTime) / 1000),
     timestamp: new Date().toISOString(),
@@ -453,6 +570,93 @@ api.get('/health/ai', (_req, res) => {
   });
 });
 
+api.get('/health/metrics', (_req, res) => {
+  const mem = process.memoryUsage();
+  res.json({
+    healthState: computeOverallHealthState(),
+    uptimeSec: Math.round((Date.now() - bootTime) / 1000),
+    requests: {
+      total: totalApiRequests,
+      errors4xx: totalApi4xx,
+      errors5xx: totalApi5xx,
+      errorRatePct: totalApiRequests > 0 ? Math.round((totalApi5xx / totalApiRequests) * 10000) / 100 : 0,
+      latency: computeApiLatencyPercentiles(),
+    },
+    memoryMb: {
+      rss: Math.round((mem.rss / (1024 * 1024)) * 10) / 10,
+      heapUsed: Math.round((mem.heapUsed / (1024 * 1024)) * 10) / 10,
+      heapTotal: Math.round((mem.heapTotal / (1024 * 1024)) * 10) / 10,
+    },
+    overload: getOverloadStats(),
+    persistence: store.getPersistenceStats(),
+    realtime: eventBus.getStats(),
+    timestamp: new Date().toISOString(),
+  });
+});
+
+// Consolidated authenticated dashboard bootstrap endpoint (replaces 12 parallel HTTP requests on initial load/refresh)
+api.get('/bootstrap', (req: AuthedRequest, res) => {
+  const mode = parseMode(req.query.mode);
+  const actorRole = req.actor?.role || 'field_responder';
+  const incidents = store.state.incidents.filter((i) => i.mode === mode);
+  const requests = store.state.reliefRequests.filter((r) => r.mode === mode);
+  const warehouses = store.state.warehouses.filter((w) => w.mode === mode);
+  const inventory = store.state.inventory.filter((i) => i.mode === mode);
+  const movements = store.state.stockMovements.filter((m) => {
+    const stock = store.state.inventory.find((s) => s.id === m.stockId);
+    return !stock || stock.mode === mode;
+  }).slice(0, 120);
+  const allocations = store.state.allocations.filter((a) => a.mode === mode);
+  const vehicles = store.state.vehicles
+    .filter((v) => v.mode === mode)
+    .map((v) => sanitizeVehicleForRole(v, actorRole));
+  const dispatches = store.state.dispatches.filter((d) => d.mode === mode);
+  const notifications = store.state.notifications.filter((n) => n.mode === mode).slice(0, 80);
+  const alerts = store.state.alerts.filter((a) => a.mode === mode).slice(0, 120);
+  const tasks = store.state.aiTasks.filter((t) => t.mode === mode).slice(0, 60);
+
+  const activeIncidents = incidents.filter((i) => i.status !== 'resolved' && i.status !== 'archived').length;
+  const criticalIncidents = incidents.filter(
+    (i) => (i.severity === 'critical' || i.severity === 'high') && i.status !== 'resolved' && i.status !== 'archived'
+  ).length;
+  const pendingRequests = requests.filter((r) => r.status !== 'closed' && r.status !== 'delivered').length;
+  const lowStockItems = inventory.filter((i) => i.availableQty <= i.minStock).length;
+  const activeDispatches = dispatches.filter((d) => d.status !== 'delivered' && d.status !== 'cancelled').length;
+  const totalPeopleAffected = incidents.reduce((sum, i) => sum + (i.peopleAffected || 0), 0);
+
+  res.setHeader('Cache-Control', 'private, no-store');
+  res.json({
+    mode,
+    incidents,
+    requests,
+    warehouses,
+    inventory,
+    movements,
+    allocations,
+    vehicles,
+    dispatches,
+    notifications,
+    alerts,
+    tasks,
+    analytics: {
+      mode,
+      kpis: {
+        activeIncidents,
+        criticalIncidents,
+        pendingRequests,
+        lowStockItems,
+        activeDispatches,
+        totalPeopleAffected,
+        totalWarehouses: warehouses.length,
+        availableVehicles: vehicles.filter((v) => v.status === 'available').length,
+      },
+      generatedAt: new Date().toISOString(),
+    },
+    integrations: store.state.integrations,
+    serverTime: new Date().toISOString(),
+  });
+});
+
 // ============================================================================
 // 2. INCIDENTS CRUD + LIFECYCLE WORKFLOWS
 // ============================================================================
@@ -569,7 +773,32 @@ api.get('/incidents', (req, res) => {
         i.type.toLowerCase().includes(search)
     );
   }
-  res.json({ incidents: list });
+  const sortBy = req.query.sort ? String(req.query.sort) : '';
+  if (sortBy === 'severity') {
+    const rank: Record<string, number> = { critical: 4, high: 3, medium: 2, low: 1 };
+    list = [...list].sort((a, b) => (rank[b.severity] || 0) - (rank[a.severity] || 0));
+  } else if (sortBy === 'peopleAffected') {
+    list = [...list].sort((a, b) => (b.peopleAffected || 0) - (a.peopleAffected || 0));
+  } else if (sortBy === 'oldest') {
+    list = [...list].sort((a, b) => a.reportedAt.localeCompare(b.reportedAt));
+  }
+
+  const total = list.length;
+  const rawLimit = req.query.limit !== undefined ? Number(req.query.limit) : null;
+  const rawOffset = req.query.offset !== undefined ? Number(req.query.offset) : 0;
+  const offset = Number.isFinite(rawOffset) && rawOffset > 0 ? Math.floor(rawOffset) : 0;
+  if (rawLimit !== null && Number.isFinite(rawLimit) && rawLimit > 0) {
+    const limit = Math.min(200, Math.max(1, Math.floor(rawLimit)));
+    const paged = list.slice(offset, offset + limit);
+    return res.json({
+      incidents: paged,
+      pagination: { total, limit, offset, hasMore: offset + limit < total },
+    });
+  }
+  res.json({
+    incidents: list,
+    pagination: { total, limit: total, offset: 0, hasMore: false },
+  });
 });
 
 api.get('/incidents/:id', (req, res) => {
@@ -5791,21 +6020,47 @@ api.post('/demo/reset', requirePermission('admin:reset_demo'), (req: AuthedReque
 
 app.use('/api/v1', api);
 
+// Global JSON error handler — handles malformed JSON (400/413) and unexpected server errors safely without leaking stack traces
+app.use((err: any, _req: express.Request, res: express.Response, next: express.NextFunction) => {
+  if (res.headersSent) return next(err);
+  if (err?.type === 'entity.too.large') {
+    return res.status(413).json({ error: 'Request payload exceeds maximum allowed size.', code: 'PAYLOAD_TOO_LARGE' });
+  }
+  if (err?.type === 'entity.parse.failed' || err instanceof SyntaxError) {
+    return res.status(400).json({ error: 'Malformed JSON request body.', code: 'INVALID_JSON' });
+  }
+  console.error(
+    JSON.stringify({
+      ts: new Date().toISOString(),
+      level: 'error',
+      service: 'resqflow-api',
+      code: 'UNHANDLED_ERROR',
+      message: err instanceof Error ? err.message : 'Unexpected server error',
+    })
+  );
+  return res.status(500).json({ error: 'Internal server error. Please retry shortly.', code: 'INTERNAL_ERROR' });
+});
+
 ensureAgentRegistrySeeded();
 
 export { app };
 export default app;
 
 // ============================================================================
-// SERVER BOOTSTRAP + DUAL WEBSOCKET UPGRADE + VITE MIDDLEWARE
+// SERVER BOOTSTRAP + DUAL WEBSOCKET UPGRADE + VITE MIDDLEWARE + GRACEFUL SHUTDOWN
 // ============================================================================
 
 async function startServer() {
   initProactiveTriggerEngine();
 
   const server = http.createServer(app);
-  const eventsWss = new WebSocketServer({ noServer: true });
-  const liveVoiceWss = new WebSocketServer({ noServer: true });
+  // Hardened HTTP server timeouts to protect against slowloris and hung sockets
+  server.headersTimeout = 30_000;
+  server.keepAliveTimeout = 65_000;
+  server.requestTimeout = 90_000;
+
+  const eventsWss = new WebSocketServer({ noServer: true, maxPayload: 16 * 1024 });
+  const liveVoiceWss = new WebSocketServer({ noServer: true, maxPayload: 2 * 1024 * 1024 });
 
   eventBus.attach(eventsWss);
   attachLiveVoiceBridge(liveVoiceWss);
@@ -5813,6 +6068,11 @@ async function startServer() {
   server.on('upgrade', (request, socket, head) => {
     const pathname = new URL(request.url || '/', 'http://localhost').pathname;
     if (pathname === '/ws/events' || pathname === '/ws/live-voice') {
+      if (isShuttingDown) {
+        socket.write('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\nServer shutting down.');
+        socket.destroy();
+        return;
+      }
       const resolved = resolveSessionFromRawUpgrade(request.headers.cookie, request.url);
       if (!resolved) {
         socket.write(
@@ -5823,6 +6083,18 @@ async function startServer() {
       }
 
       if (pathname === '/ws/events') {
+        if (!eventBus.canAcceptConnection()) {
+          socket.write(
+            'HTTP/1.1 503 Service Unavailable\r\nRetry-After: 5\r\nConnection: close\r\n\r\nRealtime capacity reached.'
+          );
+          socket.destroy();
+          return;
+        }
+        (request as http.IncomingMessage & { resqflowActor?: { uid: string; orgId: string; role: string } }).resqflowActor = {
+          uid: resolved.user.uid,
+          orgId: resolved.user.orgId,
+          role: resolved.user.role,
+        };
         eventsWss.handleUpgrade(request, socket, head, (ws) => {
           eventsWss.emit('connection', ws, request);
         });
@@ -5850,11 +6122,45 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distPath = path.resolve(process.cwd(), 'dist');
-    app.use(express.static(distPath));
+    app.use(
+      express.static(distPath, {
+        maxAge: '7d',
+        setHeaders: (res, filePath) => {
+          if (filePath.endsWith('.html') || filePath.endsWith('sw.js')) {
+            res.setHeader('Cache-Control', 'no-cache');
+          } else if (filePath.includes(`${path.sep}assets${path.sep}`)) {
+            res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+          }
+        },
+      })
+    );
     app.get('*', (_req, res) => {
+      res.setHeader('Cache-Control', 'no-cache');
       res.sendFile(path.join(distPath, 'index.html'));
     });
   }
+
+  const gracefulShutdown = (signal: string) => {
+    if (isShuttingDown) return;
+    isShuttingDown = true;
+    console.log(`[RESQFLOW] Received ${signal}. Draining connections and flushing persistent store...`);
+    eventBus.shutdown();
+    store.flushSync();
+    server.close(() => {
+      store.flushSync();
+      process.exit(0);
+    });
+    const forceTimer = setTimeout(() => {
+      store.flushSync();
+      process.exit(0);
+    }, 8000);
+    if (typeof forceTimer.unref === 'function') {
+      forceTimer.unref();
+    }
+  };
+
+  process.once('SIGTERM', () => gracefulShutdown('SIGTERM'));
+  process.once('SIGINT', () => gracefulShutdown('SIGINT'));
 
   server.listen(PORT, '0.0.0.0', () => {
     console.log(`RESQFLOW AI Command Server listening on http://0.0.0.0:${PORT}`);

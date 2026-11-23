@@ -116,22 +116,145 @@ export function requirePermission(permission: keyof typeof PERMISSIONS) {
   };
 }
 
-// Simple sliding-window in-memory rate limiter for API protection
+// Memory-bounded sliding-window rate limiter for API protection (prevents unbounded Map growth)
+const MAX_RATE_KEYS = 5000;
 const rateHits = new Map<string, { count: number; resetAt: number }>();
 
-export function rateLimit(maxPerMinute = 240) {
+function pruneRateHits(now: number) {
+  if (rateHits.size < 500) return;
+  for (const [k, v] of rateHits) {
+    if (now > v.resetAt) {
+      rateHits.delete(k);
+    }
+  }
+  if (rateHits.size > MAX_RATE_KEYS) {
+    const excess = rateHits.size - MAX_RATE_KEYS;
+    let removed = 0;
+    for (const k of rateHits.keys()) {
+      rateHits.delete(k);
+      removed += 1;
+      if (removed >= excess) break;
+    }
+  }
+}
+
+export function rateLimit(maxPerMinute = 360) {
   return (req: Request, res: Response, next: NextFunction) => {
-    const key = req.ip || 'local';
-    const now = Date.now();
-    const entry = rateHits.get(key);
-    if (!entry || now > entry.resetAt) {
-      rateHits.set(key, { count: 1, resetAt: now + 60_000 });
+    // Never throttle health/readiness probes
+    if (req.path === '/health' || req.path === '/health/live' || req.path === '/health/ready') {
       return next();
     }
-    entry.count += 1;
-    if (entry.count > maxPerMinute) {
-      return res.status(429).json({ error: 'Rate limit exceeded. Please retry shortly.' });
+    const actorKey = (req as AuthedRequest).actor?.uid;
+    const key = actorKey ? `uid:${actorKey}` : `ip:${req.ip || 'local'}`;
+    const now = Date.now();
+    if (rateHits.size > 500 && Math.random() < 0.05) {
+      pruneRateHits(now);
     }
-    next();
+
+    let entry = rateHits.get(key);
+    if (!entry || now > entry.resetAt) {
+      entry = { count: 1, resetAt: now + 60_000 };
+      rateHits.set(key, entry);
+    } else {
+      entry.count += 1;
+    }
+
+    const remaining = Math.max(0, maxPerMinute - entry.count);
+    const resetSec = Math.max(1, Math.ceil((entry.resetAt - now) / 1000));
+    res.setHeader('X-RateLimit-Limit', String(maxPerMinute));
+    res.setHeader('X-RateLimit-Remaining', String(remaining));
+    res.setHeader('X-RateLimit-Reset', String(resetSec));
+
+    if (entry.count > maxPerMinute) {
+      res.setHeader('Retry-After', String(resetSec));
+      return res.status(429).json({
+        error: 'Rate limit exceeded. Please retry shortly.',
+        code: 'RATE_LIMITED',
+        retryAfterSec: resetSec,
+      });
+    }
+    return next();
   };
 }
+
+// Priority-aware in-flight concurrency & memory overload protection
+// Sheds non-essential AI/analytics traffic first so emergency incident/relief intake stays available
+const MAX_IN_FLIGHT_TOTAL = 250;
+const SOFT_IN_FLIGHT_NON_ESSENTIAL = 140;
+const SOFT_HEAP_LIMIT_MB = 1200;
+const HARD_HEAP_LIMIT_MB = 1800;
+
+let inFlightRequests = 0;
+let peakInFlightRequests = 0;
+let sheddedRequests = 0;
+
+function isCriticalEmergencyPath(reqPath: string): boolean {
+  return (
+    reqPath.startsWith('/health') ||
+    reqPath.startsWith('/auth') ||
+    reqPath.startsWith('/incidents') ||
+    reqPath.startsWith('/relief-requests') ||
+    reqPath.startsWith('/alerts') ||
+    reqPath.startsWith('/dispatches')
+  );
+}
+
+function isNonEssentialHeavyPath(reqPath: string): boolean {
+  return (
+    reqPath.startsWith('/ai/') ||
+    reqPath.startsWith('/analytics') ||
+    reqPath.startsWith('/predictions')
+  );
+}
+
+export function overloadGuard(req: Request, res: Response, next: NextFunction) {
+  if (req.path === '/health' || req.path === '/health/live' || req.path === '/health/ready') {
+    return next();
+  }
+
+  const heapUsedMb = process.memoryUsage().heapUsed / (1024 * 1024);
+  const nonEssential = isNonEssentialHeavyPath(req.path);
+  const critical = isCriticalEmergencyPath(req.path);
+
+  if (
+    (nonEssential && (inFlightRequests >= SOFT_IN_FLIGHT_NON_ESSENTIAL || heapUsedMb >= SOFT_HEAP_LIMIT_MB)) ||
+    (!critical && inFlightRequests >= MAX_IN_FLIGHT_TOTAL) ||
+    heapUsedMb >= HARD_HEAP_LIMIT_MB
+  ) {
+    sheddedRequests += 1;
+    res.setHeader('Retry-After', '5');
+    return res.status(503).json({
+      error: nonEssential
+        ? 'Command server is prioritizing emergency operations under high load. Please retry AI/analytics shortly.'
+        : 'Server is experiencing peak emergency load. Please retry in a few seconds.',
+      code: 'SERVER_OVERLOADED',
+      retryAfterSec: 5,
+    });
+  }
+
+  inFlightRequests += 1;
+  if (inFlightRequests > peakInFlightRequests) {
+    peakInFlightRequests = inFlightRequests;
+  }
+  let decremented = false;
+  const release = () => {
+    if (decremented) return;
+    decremented = true;
+    inFlightRequests = Math.max(0, inFlightRequests - 1);
+  };
+  res.on('finish', release);
+  res.on('close', release);
+  return next();
+}
+
+export function getOverloadStats() {
+  return {
+    inFlightRequests,
+    peakInFlightRequests,
+    sheddedRequests,
+    rateLimiterBuckets: rateHits.size,
+    maxInFlightTotal: MAX_IN_FLIGHT_TOTAL,
+    softNonEssentialThreshold: SOFT_IN_FLIGHT_NON_ESSENTIAL,
+  };
+}
+

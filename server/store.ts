@@ -1614,6 +1614,13 @@ function createInitialState(): StoreState {
 
 class PersistentStore {
   public state: StoreState;
+  private saveTimer: ReturnType<typeof setTimeout> | null = null;
+  private writeInFlight: Promise<void> | null = null;
+  private dirty = false;
+  private lastFlushAt: string | null = null;
+  private lastFlushDurationMs = 0;
+  private flushCount = 0;
+  private flushErrors = 0;
 
   constructor() {
     this.state = this.load();
@@ -1718,19 +1725,109 @@ class PersistentStore {
       console.error('Failed to load store file, recreating initial state:', err);
     }
     const fresh = createInitialState();
-    this.save(fresh);
+    this.flushSync(fresh);
     return fresh;
   }
 
+  /**
+   * Coalesced non-blocking persistence: marks state dirty and schedules an
+   * asynchronous atomic write (write temp file -> rename) so rapid concurrent
+   * mutations never block the Node.js event loop or corrupt the store file.
+   */
   public save(nextState: StoreState = this.state) {
+    if (nextState !== this.state) {
+      this.state = nextState;
+    }
+    this.dirty = true;
+    // In serverless Vercel environments, flush immediately on micro-turn since process may freeze after response
+    if (process.env.VERCEL) {
+      this.flushSync(this.state);
+      return;
+    }
+    if (this.saveTimer || this.writeInFlight) {
+      return;
+    }
+    this.saveTimer = setTimeout(() => {
+      this.saveTimer = null;
+      void this.drainAsyncWrites();
+    }, 150);
+    if (typeof this.saveTimer.unref === 'function') {
+      this.saveTimer.unref();
+    }
+  }
+
+  private async drainAsyncWrites(): Promise<void> {
+    if (this.writeInFlight) return;
+    this.writeInFlight = (async () => {
+      while (this.dirty) {
+        this.dirty = false;
+        const started = Date.now();
+        try {
+          await fs.promises.mkdir(DATA_DIR, { recursive: true });
+          const payload = JSON.stringify(this.state);
+          const tmpFile = `${STORE_FILE}.${process.pid}.${Date.now()}.tmp`;
+          await fs.promises.writeFile(tmpFile, payload, 'utf8');
+          await fs.promises.rename(tmpFile, STORE_FILE);
+          this.lastFlushDurationMs = Date.now() - started;
+          this.lastFlushAt = new Date().toISOString();
+          this.flushCount += 1;
+        } catch (err) {
+          this.flushErrors += 1;
+          console.error('Failed to persist store file asynchronously:', err);
+          break;
+        }
+      }
+    })().finally(() => {
+      this.writeInFlight = null;
+      if (this.dirty && !this.saveTimer) {
+        this.saveTimer = setTimeout(() => {
+          this.saveTimer = null;
+          void this.drainAsyncWrites();
+        }, 150);
+        if (typeof this.saveTimer.unref === 'function') {
+          this.saveTimer.unref();
+        }
+      }
+    });
+    await this.writeInFlight;
+  }
+
+  /**
+   * Synchronous atomic flush reserved for startup bootstrap, Vercel serverless turns,
+   * and graceful shutdown (SIGTERM/SIGINT).
+   */
+  public flushSync(nextState: StoreState = this.state) {
+    if (this.saveTimer) {
+      clearTimeout(this.saveTimer);
+      this.saveTimer = null;
+    }
+    const started = Date.now();
     try {
       if (!fs.existsSync(DATA_DIR)) {
         fs.mkdirSync(DATA_DIR, { recursive: true });
       }
-      fs.writeFileSync(STORE_FILE, JSON.stringify(nextState, null, 2), 'utf8');
+      const tmpFile = `${STORE_FILE}.${process.pid}.sync.tmp`;
+      fs.writeFileSync(tmpFile, JSON.stringify(nextState), 'utf8');
+      fs.renameSync(tmpFile, STORE_FILE);
+      this.dirty = false;
+      this.lastFlushDurationMs = Date.now() - started;
+      this.lastFlushAt = new Date().toISOString();
+      this.flushCount += 1;
     } catch (err) {
+      this.flushErrors += 1;
       console.error('Failed to persist store file:', err);
     }
+  }
+
+  public getPersistenceStats() {
+    return {
+      dirty: this.dirty,
+      writeInFlight: Boolean(this.writeInFlight),
+      lastFlushAt: this.lastFlushAt,
+      lastFlushDurationMs: this.lastFlushDurationMs,
+      flushCount: this.flushCount,
+      flushErrors: this.flushErrors,
+    };
   }
 
   public addAudit(entry: Omit<AuditLog, 'id' | 'timestamp'>): AuditLog {

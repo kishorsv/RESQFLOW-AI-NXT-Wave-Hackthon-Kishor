@@ -50,22 +50,26 @@ const stockLockTails = new Map<string, Promise<void>>();
 
 export async function withStockLock<T>(stockIds: string[], fn: () => T | Promise<T>): Promise<T> {
   const uniqueSorted = Array.from(new Set(stockIds)).sort();
-  const releases: (() => void)[] = [];
+  const acquired: { id: string; chained: Promise<void>; release: () => void }[] = [];
   for (const id of uniqueSorted) {
     const prev = stockLockTails.get(id) ?? Promise.resolve();
     let release!: () => void;
     const next = new Promise<void>((resolve) => {
       release = resolve;
     });
-    stockLockTails.set(id, prev.then(() => next));
+    const chained = prev.then(() => next);
+    stockLockTails.set(id, chained);
     await prev;
-    releases.push(release);
+    acquired.push({ id, chained, release });
   }
   try {
     return await fn();
   } finally {
-    for (const rel of releases) {
-      rel();
+    for (const item of acquired) {
+      item.release();
+      if (stockLockTails.get(item.id) === item.chained) {
+        stockLockTails.delete(item.id);
+      }
     }
   }
 }

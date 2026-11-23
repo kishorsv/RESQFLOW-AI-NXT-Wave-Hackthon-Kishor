@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged, type User } from 'firebase/auth';
 import {
   Activity,
@@ -49,6 +49,7 @@ import {
   sanitizeReturnPath,
   type ParsedAppRoute,
 } from './lib/authRoutes';
+import { ErrorBoundary } from './components/ErrorBoundary';
 import { OfflineSyncPanel } from './components/OfflineSyncPanel';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { SessionTimerIndicator } from './components/SessionTimerIndicator';
@@ -89,23 +90,59 @@ import type {
   Vehicle,
   Warehouse,
 } from './shared/types';
-import { AICommandCenterView } from './components/views/AICommandCenterView';
-import { AIIntelligenceView } from './components/views/AIIntelligenceView';
-import { AgentCenterView } from './components/views/AgentCenterView';
-import { AllocationView } from './components/views/AllocationView';
-import { AnalyticsView } from './components/views/AnalyticsView';
+// Keep public homepage & authentication screens eager for instant first paint
 import { AuthView, type SessionTimingMeta } from './components/views/AuthView';
-import { EmergencyMapView } from './components/views/EmergencyMapView';
-import { IncidentsView } from './components/views/IncidentsView';
 import { LandingView } from './components/views/LandingView';
-import { LogisticsDispatchView } from './components/views/LogisticsDispatchView';
-import { AdminOrgSettingsView, NotificationsView } from './components/views/NotificationsAdminView';
-import { OverviewView } from './components/views/OverviewView';
-import { ReliefRequestsView } from './components/views/ReliefRequestsView';
-import { RiskIntelligenceView } from './components/views/RiskIntelligenceView';
-import { Tactical3DTwinView } from './components/views/Tactical3DTwinView';
-import { WarehousesInventoryView } from './components/views/WarehousesInventoryView';
-import { WorkspaceHubView } from './components/views/WorkspaceHubView';
+
+// Lazy-load heavy authenticated Command Center views so public visitors never download Three.js, Recharts, Maps, or dashboard bundles
+const AICommandCenterView = lazy(() =>
+  import('./components/views/AICommandCenterView').then((m) => ({ default: m.AICommandCenterView }))
+);
+const AIIntelligenceView = lazy(() =>
+  import('./components/views/AIIntelligenceView').then((m) => ({ default: m.AIIntelligenceView }))
+);
+const AgentCenterView = lazy(() =>
+  import('./components/views/AgentCenterView').then((m) => ({ default: m.AgentCenterView }))
+);
+const AllocationView = lazy(() =>
+  import('./components/views/AllocationView').then((m) => ({ default: m.AllocationView }))
+);
+const AnalyticsView = lazy(() =>
+  import('./components/views/AnalyticsView').then((m) => ({ default: m.AnalyticsView }))
+);
+const EmergencyMapView = lazy(() =>
+  import('./components/views/EmergencyMapView').then((m) => ({ default: m.EmergencyMapView }))
+);
+const IncidentsView = lazy(() =>
+  import('./components/views/IncidentsView').then((m) => ({ default: m.IncidentsView }))
+);
+const LogisticsDispatchView = lazy(() =>
+  import('./components/views/LogisticsDispatchView').then((m) => ({ default: m.LogisticsDispatchView }))
+);
+const NotificationsView = lazy(() =>
+  import('./components/views/NotificationsAdminView').then((m) => ({ default: m.NotificationsView }))
+);
+const AdminOrgSettingsView = lazy(() =>
+  import('./components/views/NotificationsAdminView').then((m) => ({ default: m.AdminOrgSettingsView }))
+);
+const OverviewView = lazy(() =>
+  import('./components/views/OverviewView').then((m) => ({ default: m.OverviewView }))
+);
+const ReliefRequestsView = lazy(() =>
+  import('./components/views/ReliefRequestsView').then((m) => ({ default: m.ReliefRequestsView }))
+);
+const RiskIntelligenceView = lazy(() =>
+  import('./components/views/RiskIntelligenceView').then((m) => ({ default: m.RiskIntelligenceView }))
+);
+const Tactical3DTwinView = lazy(() =>
+  import('./components/views/Tactical3DTwinView').then((m) => ({ default: m.Tactical3DTwinView }))
+);
+const WarehousesInventoryView = lazy(() =>
+  import('./components/views/WarehousesInventoryView').then((m) => ({ default: m.WarehousesInventoryView }))
+);
+const WorkspaceHubView = lazy(() =>
+  import('./components/views/WorkspaceHubView').then((m) => ({ default: m.WorkspaceHubView }))
+);
 
 interface NavItem {
   id: string;
@@ -616,41 +653,54 @@ export default function App() {
     }
   }, []);
 
+  const fetchInFlightRef = useRef<Promise<void> | null>(null);
+  const wsDebounceTimerRef = useRef<number | null>(null);
+  const wsPendingScopeRef = useRef<'none' | 'inventory' | 'logistics' | 'all'>('none');
+
   const fetchAllData = useCallback(async () => {
     if (!isAuthenticated) return;
-    try {
-      const [inc, req, wh, inv, alloc, veh, dsp, notif, alrt, tasks, an, health] = await Promise.all([
-        apiRequest<{ incidents: Incident[] }>(`/incidents?mode=${mode}`),
-        apiRequest<{ requests: ReliefRequest[] }>(`/relief-requests?mode=${mode}`),
-        apiRequest<{ warehouses: Warehouse[] }>(`/warehouses?mode=${mode}`),
-        apiRequest<{ inventory: InventoryStock[]; movements: StockMovement[] }>(`/inventory?mode=${mode}`),
-        apiRequest<{ allocations: Allocation[] }>(`/allocations?mode=${mode}`),
-        apiRequest<{ vehicles: Vehicle[] }>(`/vehicles?mode=${mode}`),
-        apiRequest<{ dispatches: Dispatch[] }>(`/dispatches?mode=${mode}`),
-        apiRequest<{ notifications: AppNotification[] }>(`/notifications?mode=${mode}`),
-        apiRequest<{ alerts: AlertRecord[] }>(`/alerts?mode=${mode}`),
-        apiRequest<{ tasks: StructuredAIAgentOutput[] }>(`/ai/tasks?mode=${mode}`),
-        apiRequest(`/analytics/overview?mode=${mode}`),
-        apiRequest<{ integrations: IntegrationHealth[] }>('/health/integrations'),
-      ]);
-      setIncidents(inc.incidents);
-      setRequests(req.requests);
-      setWarehouses(wh.warehouses);
-      setInventory(inv.inventory);
-      setMovements(inv.movements);
-      setAllocations(alloc.allocations);
-      setVehicles(veh.vehicles);
-      setDispatches(dsp.dispatches);
-      setNotifications(notif.notifications);
-      setAlerts(alrt.alerts);
-      setAiTasks(tasks.tasks);
-      setAnalytics(an);
-      setIntegrations(health.integrations);
-    } catch (err) {
-      console.error('Failed to refresh operational state:', err);
-    } finally {
-      setInitialLoading(false);
+    if (fetchInFlightRef.current) {
+      return fetchInFlightRef.current;
     }
+    const task = (async () => {
+      try {
+        const boot = await apiRequest<{
+          incidents: Incident[];
+          requests: ReliefRequest[];
+          warehouses: Warehouse[];
+          inventory: InventoryStock[];
+          movements: StockMovement[];
+          allocations: Allocation[];
+          vehicles: Vehicle[];
+          dispatches: Dispatch[];
+          notifications: AppNotification[];
+          alerts: AlertRecord[];
+          tasks: StructuredAIAgentOutput[];
+          analytics: any;
+          integrations: IntegrationHealth[];
+        }>(`/bootstrap?mode=${mode}`);
+        setIncidents(boot.incidents);
+        setRequests(boot.requests);
+        setWarehouses(boot.warehouses);
+        setInventory(boot.inventory);
+        setMovements(boot.movements);
+        setAllocations(boot.allocations);
+        setVehicles(boot.vehicles);
+        setDispatches(boot.dispatches);
+        setNotifications(boot.notifications);
+        setAlerts(boot.alerts);
+        setAiTasks(boot.tasks);
+        setAnalytics(boot.analytics);
+        setIntegrations(boot.integrations);
+      } catch (err) {
+        console.error('Failed to refresh operational state:', err);
+      } finally {
+        setInitialLoading(false);
+        fetchInFlightRef.current = null;
+      }
+    })();
+    fetchInFlightRef.current = task;
+    return task;
   }, [isAuthenticated, mode]);
 
   const refreshInventorySlice = useCallback(async () => {
@@ -705,11 +755,46 @@ export default function App() {
     }
   }, [isAuthenticated, fetchAllData]);
 
+  // Coalesced & debounced realtime refresh (prevents API amplification storms during rapid event bursts)
+  const scheduleRealtimeRefresh = useCallback(
+    (scope: 'inventory' | 'logistics' | 'all') => {
+      const current = wsPendingScopeRef.current;
+      if (current === 'none') {
+        wsPendingScopeRef.current = scope;
+      } else if (current !== scope) {
+        wsPendingScopeRef.current = 'all';
+      }
+      if (wsDebounceTimerRef.current !== null) return;
+      wsDebounceTimerRef.current = window.setTimeout(() => {
+        wsDebounceTimerRef.current = null;
+        const nextScope = wsPendingScopeRef.current;
+        wsPendingScopeRef.current = 'none';
+        if (nextScope === 'inventory') {
+          void refreshInventorySlice();
+        } else if (nextScope === 'logistics') {
+          void refreshLogisticsSlice();
+        } else if (nextScope === 'all') {
+          void fetchAllData();
+        }
+      }, 350);
+    },
+    [fetchAllData, refreshInventorySlice, refreshLogisticsSlice]
+  );
+
+  useEffect(() => {
+    return () => {
+      if (wsDebounceTimerRef.current !== null) {
+        window.clearTimeout(wsDebounceTimerRef.current);
+        wsDebounceTimerRef.current = null;
+      }
+    };
+  }, []);
+
   // Real-time WebSocket event pipeline (strictly gated on active authentication)
   const { connectionState, recentEvents } = useRealtimeEvents((ev) => {
     if (ev.mode !== mode) return;
     if (ev.event_type.startsWith('inventory.') || ev.event_type.startsWith('warehouse.')) {
-      void refreshInventorySlice();
+      scheduleRealtimeRefresh('inventory');
     } else if (
       ev.event_type.startsWith('dispatch.') ||
       ev.event_type.startsWith('allocation.') ||
@@ -718,11 +803,22 @@ export default function App() {
       ev.event_type.startsWith('route.') ||
       ev.event_type.startsWith('vehicle.')
     ) {
-      void refreshLogisticsSlice();
+      scheduleRealtimeRefresh('logistics');
     } else {
-      void fetchAllData();
+      scheduleRealtimeRefresh('all');
     }
   }, isAuthenticated);
+
+  // Graceful polling fallback when WebSocket is DEGRADED so command center stays current even if WS is blocked
+  useEffect(() => {
+    if (!isAuthenticated || connectionState !== 'DEGRADED') return;
+    const pollId = window.setInterval(() => {
+      if (typeof document === 'undefined' || !document.hidden) {
+        void fetchAllData();
+      }
+    }, 30_000);
+    return () => window.clearInterval(pollId);
+  }, [isAuthenticated, connectionState, fetchAllData]);
 
   // Persistent Offline Action Queue auto-sync lifecycle (strictly gated on authentication)
   const offlineSync = useOfflineSync(
@@ -1419,160 +1515,164 @@ export default function App() {
             </div>
           )}
 
-          {/* Active Command View */}
+          {/* Active Command View — Isolated ErrorBoundary + Suspense per lazy-loaded module */}
           <main className="flex-1 p-4 sm:p-6 lg:p-8 max-w-[1560px] w-full mx-auto rf-animate-in">
-            {activeView === 'overview' &&
-              (initialLoading && !analytics ? (
-                <DashboardSkeleton />
-              ) : (
-                <OverviewView
-                  mode={mode}
-                  analytics={analytics}
-                  incidents={incidents}
-                  warehouses={warehouses}
-                  notifications={notifications}
-                  recentEvents={recentEvents}
-                  integrations={integrations}
-                  connectionState={connectionState}
-                  onNavigate={setActiveView}
-                  onRefresh={fetchAllData}
-                />
-              ))}
-            {activeView === 'map' && (
-              <EmergencyMapView
-                mode={mode}
-                incidents={incidents}
-                warehouses={warehouses}
-                inventory={inventory}
-                reliefRequests={requests}
-                dispatches={dispatches}
-                vehicles={vehicles}
-                mapsQuotaExceeded={mapsQuotaExceeded}
-                onNavigate={setActiveView}
-              />
-            )}
-            {activeView === 'tactical-3d' && (
-              <Tactical3DTwinView
-                mode={mode}
-                incidents={incidents}
-                warehouses={warehouses}
-                dispatches={dispatches}
-                onOpenIncidents={() => setActiveView('incidents')}
-              />
-            )}
-            {activeView === 'incidents' && (
-              <IncidentsView
-                mode={mode}
-                incidents={incidents}
-                onRefresh={fetchAllData}
-                onOpenAICommand={(sessionId) => {
-                  setSelectedAISessionId(sessionId || null);
-                  setActiveView('ai-command');
-                }}
-              />
-            )}
-            {activeView === 'risk' && (
-              <RiskIntelligenceView mode={mode} incidents={incidents} onRefresh={fetchAllData} />
-            )}
-            {activeView === 'relief' && (
-              <ReliefRequestsView
-                mode={mode}
-                requests={requests}
-                incidents={incidents}
-                onRefresh={fetchAllData}
-                onNavigate={setActiveView}
-              />
-            )}
-            {(activeView === 'warehouses' || activeView === 'inventory') && (
-              <WarehousesInventoryView
-                key={activeView}
-                mode={mode}
-                initialTab={activeView === 'warehouses' ? 'warehouses' : 'inventory'}
-                warehouses={warehouses}
-                inventory={inventory}
-                movements={movements}
-                onRefresh={fetchAllData}
-                onNavigate={setActiveView}
-              />
-            )}
-            {activeView === 'allocations' && (
-              <AllocationView
-                mode={mode}
-                allocations={allocations}
-                requests={requests}
-                vehicles={vehicles}
-                warehouses={warehouses}
-                onRefresh={fetchAllData}
-                onNavigate={setActiveView}
-              />
-            )}
-            {(activeView === 'routes' || activeView === 'vehicles' || activeView === 'dispatches') && (
-              <LogisticsDispatchView
-                key={activeView}
-                mode={mode}
-                initialTab={activeView}
-                warehouses={warehouses}
-                incidents={incidents}
-                requests={requests}
-                allocations={allocations}
-                vehicles={vehicles}
-                dispatches={dispatches}
-                onRefresh={fetchAllData}
-              />
-            )}
-            {activeView === 'ai-command' && (
-              <AICommandCenterView
-                mode={mode}
-                incidents={incidents}
-                initialSessionId={selectedAISessionId}
-                onRefresh={fetchAllData}
-              />
-            )}
-            {activeView === 'ai-copilot' && <AIIntelligenceView mode={mode} incidents={incidents} />}
-            {activeView === 'agents' && (
-              <AgentCenterView mode={mode} tasks={aiTasks} onRefresh={fetchAllData} />
-            )}
-            {activeView === 'workspace' && (
-              <WorkspaceHubView
-                firebaseUid={fbUser?.uid || authUser.firebaseUid || null}
-                hasWorkspaceToken={hasWorkspaceToken}
-                onSignInGoogle={handleConnectGoogleWorkspace}
-                incidents={incidents}
-                requests={requests}
-                inventory={inventory}
-              />
-            )}
-            {activeView === 'analytics' && (
-              <AnalyticsView
-                mode={mode}
-                analytics={analytics}
-                warehouses={warehouses}
-                onNavigate={setActiveView}
-              />
-            )}
-            {activeView === 'notifications' && (
-              <NotificationsView
-                mode={mode}
-                notifications={notifications}
-                alerts={alerts}
-                onRefresh={fetchAllData}
-              />
-            )}
-            {(activeView === 'organizations' || activeView === 'admin' || activeView === 'settings') && (
-              <AdminOrgSettingsView
-                mode={mode}
-                initialSection={activeView}
-                currentRole={role}
-                baseRole={authUser.baseRole}
-                userProvider={authUser.provider}
-                onChangeRole={handleChangeRole}
-                onChangeMode={setMode}
-                theme={theme}
-                onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
-                integrations={integrations}
-                onRefresh={fetchAllData}
-              />
-            )}
+            <ErrorBoundary inline resetKey={activeView}>
+              <Suspense fallback={<DashboardSkeleton />}>
+                {activeView === 'overview' &&
+                  (initialLoading && !analytics ? (
+                    <DashboardSkeleton />
+                  ) : (
+                    <OverviewView
+                      mode={mode}
+                      analytics={analytics}
+                      incidents={incidents}
+                      warehouses={warehouses}
+                      notifications={notifications}
+                      recentEvents={recentEvents}
+                      integrations={integrations}
+                      connectionState={connectionState}
+                      onNavigate={setActiveView}
+                      onRefresh={fetchAllData}
+                    />
+                  ))}
+                {activeView === 'map' && (
+                  <EmergencyMapView
+                    mode={mode}
+                    incidents={incidents}
+                    warehouses={warehouses}
+                    inventory={inventory}
+                    reliefRequests={requests}
+                    dispatches={dispatches}
+                    vehicles={vehicles}
+                    mapsQuotaExceeded={mapsQuotaExceeded}
+                    onNavigate={setActiveView}
+                  />
+                )}
+                {activeView === 'tactical-3d' && (
+                  <Tactical3DTwinView
+                    mode={mode}
+                    incidents={incidents}
+                    warehouses={warehouses}
+                    dispatches={dispatches}
+                    onOpenIncidents={() => setActiveView('incidents')}
+                  />
+                )}
+                {activeView === 'incidents' && (
+                  <IncidentsView
+                    mode={mode}
+                    incidents={incidents}
+                    onRefresh={fetchAllData}
+                    onOpenAICommand={(sessionId) => {
+                      setSelectedAISessionId(sessionId || null);
+                      setActiveView('ai-command');
+                    }}
+                  />
+                )}
+                {activeView === 'risk' && (
+                  <RiskIntelligenceView mode={mode} incidents={incidents} onRefresh={fetchAllData} />
+                )}
+                {activeView === 'relief' && (
+                  <ReliefRequestsView
+                    mode={mode}
+                    requests={requests}
+                    incidents={incidents}
+                    onRefresh={fetchAllData}
+                    onNavigate={setActiveView}
+                  />
+                )}
+                {(activeView === 'warehouses' || activeView === 'inventory') && (
+                  <WarehousesInventoryView
+                    key={activeView}
+                    mode={mode}
+                    initialTab={activeView === 'warehouses' ? 'warehouses' : 'inventory'}
+                    warehouses={warehouses}
+                    inventory={inventory}
+                    movements={movements}
+                    onRefresh={fetchAllData}
+                    onNavigate={setActiveView}
+                  />
+                )}
+                {activeView === 'allocations' && (
+                  <AllocationView
+                    mode={mode}
+                    allocations={allocations}
+                    requests={requests}
+                    vehicles={vehicles}
+                    warehouses={warehouses}
+                    onRefresh={fetchAllData}
+                    onNavigate={setActiveView}
+                  />
+                )}
+                {(activeView === 'routes' || activeView === 'vehicles' || activeView === 'dispatches') && (
+                  <LogisticsDispatchView
+                    key={activeView}
+                    mode={mode}
+                    initialTab={activeView}
+                    warehouses={warehouses}
+                    incidents={incidents}
+                    requests={requests}
+                    allocations={allocations}
+                    vehicles={vehicles}
+                    dispatches={dispatches}
+                    onRefresh={fetchAllData}
+                  />
+                )}
+                {activeView === 'ai-command' && (
+                  <AICommandCenterView
+                    mode={mode}
+                    incidents={incidents}
+                    initialSessionId={selectedAISessionId}
+                    onRefresh={fetchAllData}
+                  />
+                )}
+                {activeView === 'ai-copilot' && <AIIntelligenceView mode={mode} incidents={incidents} />}
+                {activeView === 'agents' && (
+                  <AgentCenterView mode={mode} tasks={aiTasks} onRefresh={fetchAllData} />
+                )}
+                {activeView === 'workspace' && (
+                  <WorkspaceHubView
+                    firebaseUid={fbUser?.uid || authUser.firebaseUid || null}
+                    hasWorkspaceToken={hasWorkspaceToken}
+                    onSignInGoogle={handleConnectGoogleWorkspace}
+                    incidents={incidents}
+                    requests={requests}
+                    inventory={inventory}
+                  />
+                )}
+                {activeView === 'analytics' && (
+                  <AnalyticsView
+                    mode={mode}
+                    analytics={analytics}
+                    warehouses={warehouses}
+                    onNavigate={setActiveView}
+                  />
+                )}
+                {activeView === 'notifications' && (
+                  <NotificationsView
+                    mode={mode}
+                    notifications={notifications}
+                    alerts={alerts}
+                    onRefresh={fetchAllData}
+                  />
+                )}
+                {(activeView === 'organizations' || activeView === 'admin' || activeView === 'settings') && (
+                  <AdminOrgSettingsView
+                    mode={mode}
+                    initialSection={activeView}
+                    currentRole={role}
+                    baseRole={authUser.baseRole}
+                    userProvider={authUser.provider}
+                    onChangeRole={handleChangeRole}
+                    onChangeMode={setMode}
+                    theme={theme}
+                    onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
+                    integrations={integrations}
+                    onRefresh={fetchAllData}
+                  />
+                )}
+              </Suspense>
+            </ErrorBoundary>
           </main>
         </div>
       </div>

@@ -10,7 +10,9 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "lint:rules": "eslint firestore.rules DRAFT_firestore.rules"
+    "lint:rules": "eslint firestore.rules DRAFT_firestore.rules",
+    "test:audit": "tsx tests/audit_suite.ts",
+    "test:load": "tsx tests/load_benchmark.ts"
   },
   "dependencies": {
     "@google/genai": "^3.6.1",

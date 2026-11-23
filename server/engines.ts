@@ -253,8 +253,10 @@ const WMO_CODES: Record<number, string> = {
 
 const WEATHER_RULE_VERSION = 'weather-risk-v2.0';
 
-// Provider telemetry & in-flight deduplication map
+// Provider telemetry, circuit breaker & in-flight deduplication map
 const weatherInFlight = new Map<string, Promise<WeatherObservation>>();
+let weatherConsecutiveFailures = 0;
+let weatherCircuitOpenUntil = 0;
 const weatherProviderStats = {
   provider: 'Open-Meteo REST API',
   endpoint: 'https://api.open-meteo.com/v1/forecast',
@@ -274,9 +276,11 @@ export function getWeatherProviderStatus() {
     (w) => computeFreshness(w.fetchTimestamp, freshnessLimit) === 'fresh'
   ).length;
   const health = store.state.integrations.find((i) => i.id === 'int-weather');
+  const circuitOpen = weatherCircuitOpenUntil > Date.now();
   return {
     provider: weatherProviderStats.provider,
-    status: health?.status || 'healthy',
+    status: circuitOpen ? 'degraded' : health?.status || 'healthy',
+    circuitOpen,
     totalRequests: weatherProviderStats.totalRequests,
     cacheHits: weatherProviderStats.cacheHits,
     dedupedHits: weatherProviderStats.dedupedHits,
@@ -747,7 +751,8 @@ export async function fetchLiveWeather(
     )}&current=temperature_2m,relative_humidity_2m,apparent_temperature,precipitation,rain,weather_code,wind_speed_10m,wind_gusts_10m,wind_direction_10m,surface_pressure&hourly=temperature_2m,precipitation,precipitation_probability,wind_speed_10m&daily=temperature_2m_max,temperature_2m_min,precipitation_sum,wind_speed_10m_max&forecast_days=3&timezone=auto`;
 
     let lastErr: unknown = null;
-    if (!options?.simulateOutage) {
+    const circuitOpen = weatherCircuitOpenUntil > Date.now();
+    if (!options?.simulateOutage && !circuitOpen) {
       for (let attempt = 0; attempt < 2; attempt++) {
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), 7000);
@@ -755,6 +760,8 @@ export async function fetchLiveWeather(
           const resp = await fetch(url, { signal: controller.signal });
           clearTimeout(timer);
           if (!resp.ok) throw new Error(`Open-Meteo HTTP ${resp.status}`);
+          weatherConsecutiveFailures = 0;
+          weatherCircuitOpenUntil = 0;
           const json = (await resp.json()) as any;
           const cur = json.current || {};
           const hourly = json.hourly || {};
@@ -876,9 +883,17 @@ export async function fetchLiveWeather(
         } catch (err) {
           clearTimeout(timer);
           lastErr = err;
-          await new Promise((r) => setTimeout(r, 300 * (attempt + 1)));
+          // Bounded exponential backoff with jitter to prevent retry storms
+          const jitterMs = Math.floor(Math.random() * 150);
+          await new Promise((r) => setTimeout(r, 250 * Math.pow(2, attempt) + jitterMs));
         }
       }
+      weatherConsecutiveFailures += 1;
+      if (weatherConsecutiveFailures >= 4) {
+        weatherCircuitOpenUntil = Date.now() + 30_000;
+      }
+    } else if (circuitOpen) {
+      lastErr = new Error('Weather provider circuit breaker open after repeated upstream failures; serving cached/unavailable status.');
     } else {
       lastErr = new Error('Simulated weather provider outage for resilience verification');
     }

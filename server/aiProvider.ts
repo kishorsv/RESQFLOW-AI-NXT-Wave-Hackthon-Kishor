@@ -64,6 +64,45 @@ const providerMetrics: Record<'gemini' | 'openai', ProviderMetrics> = {
 const aiCallTimestamps: number[] = [];
 const AI_RATE_LIMIT_PER_MIN = 30;
 const DEFAULT_TOKEN_BUDGET = 12000;
+const MAX_CONCURRENT_AI_CALLS = 6;
+const CIRCUIT_FAILURE_THRESHOLD = 5;
+const CIRCUIT_COOLDOWN_MS = 30_000;
+
+let activeAiCalls = 0;
+
+interface CircuitState {
+  consecutiveFailures: number;
+  openUntil: number;
+}
+
+const providerCircuits: Record<'gemini' | 'openai', CircuitState> = {
+  gemini: { consecutiveFailures: 0, openUntil: 0 },
+  openai: { consecutiveFailures: 0, openUntil: 0 },
+};
+
+function isCircuitOpen(provider: 'gemini' | 'openai'): boolean {
+  const c = providerCircuits[provider];
+  if (c.openUntil === 0) return false;
+  if (Date.now() >= c.openUntil) {
+    // Allow half-open probe
+    c.openUntil = 0;
+    return false;
+  }
+  return true;
+}
+
+function recordCircuitSuccess(provider: 'gemini' | 'openai') {
+  providerCircuits[provider].consecutiveFailures = 0;
+  providerCircuits[provider].openUntil = 0;
+}
+
+function recordCircuitFailure(provider: 'gemini' | 'openai') {
+  const c = providerCircuits[provider];
+  c.consecutiveFailures += 1;
+  if (c.consecutiveFailures >= CIRCUIT_FAILURE_THRESHOLD) {
+    c.openUntil = Date.now() + CIRCUIT_COOLDOWN_MS;
+  }
+}
 
 export function estimateTokens(text: string): number {
   return Math.max(1, Math.ceil(text.length / 4));
@@ -88,13 +127,13 @@ export function getAIProviderHealth(): AIProviderStatus {
 
   const geminiStatus: 'healthy' | 'degraded' | 'unconfigured' = !geminiConfigured
     ? 'unconfigured'
-    : geminiM.lastError && (!geminiM.lastSuccessAt || geminiM.failedCalls > geminiM.totalCalls / 2)
+    : isCircuitOpen('gemini') || (geminiM.lastError && (!geminiM.lastSuccessAt || geminiM.failedCalls > geminiM.totalCalls / 2))
     ? 'degraded'
     : 'healthy';
 
   const openaiStatus: 'healthy' | 'degraded' | 'unconfigured' = !openaiConfigured
     ? 'unconfigured'
-    : openaiM.lastError && (!openaiM.lastSuccessAt || openaiM.failedCalls > openaiM.totalCalls / 2)
+    : isCircuitOpen('openai') || (openaiM.lastError && (!openaiM.lastSuccessAt || openaiM.failedCalls > openaiM.totalCalls / 2))
     ? 'degraded'
     : 'healthy';
 
@@ -203,6 +242,18 @@ export async function synthesizeCoordinationPlanWithAI(params: {
     };
   }
 
+  if (activeAiCalls >= MAX_CONCURRENT_AI_CALLS) {
+    return {
+      available: false,
+      provider: null,
+      model: null,
+      output: null,
+      tokensEstimated: 0,
+      latencyMs: Date.now() - started,
+      error: 'AI synthesis concurrency capacity reached; continuing with verified deterministic coordination outputs.',
+    };
+  }
+
   if (!checkAIRateLimit()) {
     return {
       available: false,
@@ -214,6 +265,9 @@ export async function synthesizeCoordinationPlanWithAI(params: {
       error: 'AI provider rate limit reached; continuing with verified deterministic coordination outputs.',
     };
   }
+
+  activeAiCalls += 1;
+  try {
 
   const systemInstruction = [
     'You are the RESQFLOW AI Response Planning Synthesis Layer.',
@@ -229,7 +283,7 @@ export async function synthesizeCoordinationPlanWithAI(params: {
 
   // 1. Try Gemini Primary (gemini-4-hydrogen -> gemini-3.1-flash-lite)
   const geminiKey = process.env.GEMINI_API_KEY;
-  if (geminiKey) {
+  if (geminiKey && !isCircuitOpen('gemini')) {
     const ai = new GoogleGenAI({
       apiKey: geminiKey,
       httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
@@ -273,6 +327,7 @@ export async function synthesizeCoordinationPlanWithAI(params: {
         providerMetrics.gemini.totalLatencyMs += latency;
         providerMetrics.gemini.lastSuccessAt = new Date().toISOString();
         providerMetrics.gemini.lastError = null;
+        recordCircuitSuccess('gemini');
         store.updateIntegrationHealth('int-gemini', {
           status: 'healthy',
           lastSuccessAt: providerMetrics.gemini.lastSuccessAt,
@@ -294,6 +349,7 @@ export async function synthesizeCoordinationPlanWithAI(params: {
         providerMetrics.gemini.lastError = lastGeminiErr;
       }
     }
+    recordCircuitFailure('gemini');
     store.updateIntegrationHealth('int-gemini', {
       status: 'degraded',
       lastError: lastGeminiErr,
@@ -302,7 +358,7 @@ export async function synthesizeCoordinationPlanWithAI(params: {
 
   // 2. Optional OpenAI fallback if OPENAI_API_KEY is configured
   const openaiKey = process.env.OPENAI_API_KEY;
-  if (openaiKey) {
+  if (openaiKey && !isCircuitOpen('openai')) {
     providerMetrics.openai.totalCalls += 1;
     const callStart = Date.now();
     try {
@@ -335,6 +391,7 @@ export async function synthesizeCoordinationPlanWithAI(params: {
       providerMetrics.openai.totalLatencyMs += latency;
       providerMetrics.openai.lastSuccessAt = new Date().toISOString();
       providerMetrics.openai.lastError = null;
+      recordCircuitSuccess('openai');
       return {
         available: true,
         provider: 'openai',
@@ -347,6 +404,7 @@ export async function synthesizeCoordinationPlanWithAI(params: {
     } catch (err) {
       providerMetrics.openai.failedCalls += 1;
       providerMetrics.openai.lastError = err instanceof Error ? err.message : String(err);
+      recordCircuitFailure('openai');
     }
   }
 
@@ -359,6 +417,11 @@ export async function synthesizeCoordinationPlanWithAI(params: {
     latencyMs: Date.now() - started,
     error: !geminiKey && !openaiKey
       ? 'No live LLM provider API key configured; deterministic multi-agent analysis and validation completed without fabricated AI prose.'
+      : isCircuitOpen('gemini')
+      ? 'AI provider circuit breaker temporarily open after repeated upstream failures; deterministic coordination outputs preserved.'
       : providerMetrics.gemini.lastError || providerMetrics.openai.lastError || 'AI synthesis provider unavailable.',
   };
+  } finally {
+    activeAiCalls = Math.max(0, activeAiCalls - 1);
+  }
 }

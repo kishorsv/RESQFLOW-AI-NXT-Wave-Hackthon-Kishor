@@ -214,12 +214,17 @@ export async function apiRequest<T = any>(
       throw new ApiError('Offline Mode: no cached snapshot available for this view yet.', 0, 'OFFLINE');
     }
 
+    const timeoutMs = path.startsWith('/ai/') ? 45_000 : 15_000;
+    const controller = new AbortController();
+    const timer = typeof window !== 'undefined' ? window.setTimeout(() => controller.abort(), timeoutMs) : null;
     try {
       const resp = await fetch(fullUrl, {
         method,
         headers,
         credentials: 'include',
+        signal: controller.signal,
       });
+      if (timer) window.clearTimeout(timer);
       const contentType = resp.headers.get('content-type') || '';
       if (!resp.ok) {
         let errMsg = `HTTP ${resp.status}`;
@@ -248,10 +253,14 @@ export async function apiRequest<T = any>(
       }
       return (await resp.text()) as unknown as T;
     } catch (err) {
+      if (timer) window.clearTimeout(timer);
       if (err instanceof ApiError) throw err;
       if (!authPath) {
         const cached = await getCachedApiRead<T>(fullUrl);
         if (cached) return cached.data;
+      }
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        throw new ApiError('Request timed out. The server took too long to respond.', 504, 'TIMEOUT');
       }
       throw err;
     }
@@ -304,13 +313,18 @@ export async function apiRequest<T = any>(
     );
   }
 
+  const mutTimeoutMs = path.startsWith('/ai/') ? 60_000 : 20_000;
+  const mutController = new AbortController();
+  const mutTimer = typeof window !== 'undefined' ? window.setTimeout(() => mutController.abort(), mutTimeoutMs) : null;
   try {
     const resp = await fetch(fullUrl, {
       method,
       headers,
       credentials: 'include',
       body: serializedBody ?? undefined,
+      signal: mutController.signal,
     });
+    if (mutTimer) window.clearTimeout(mutTimer);
 
     // If intercepted and persisted by Service Worker while offline
     if (queueable && resp.status === 202 && resp.headers.get('x-resqflow-queued') === 'true') {
@@ -343,7 +357,11 @@ export async function apiRequest<T = any>(
     }
     return (await resp.text()) as unknown as T;
   } catch (err) {
+    if (mutTimer) window.clearTimeout(mutTimer);
     if (err instanceof ApiError) throw err;
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw new ApiError('Operation timed out. Please check your connection and try again.', 504, 'TIMEOUT');
+    }
     // Only fall back to persistent offline queue on transport/network failure (TypeError)
     if (queueable && err instanceof TypeError) {
       return queueMutationLocally();
@@ -587,8 +605,9 @@ export function useRealtimeEvents(onEvent: (event: SystemEvent) => void, enabled
         }
         reconnectAttempt += 1;
         setConnectionState(reconnectAttempt > 4 ? 'DEGRADED' : 'RECONNECTING');
-        const delay = Math.min(15000, 1000 * Math.pow(1.8, Math.min(reconnectAttempt, 5)));
-        reconnectTimer = window.setTimeout(connect, delay);
+        const baseDelay = Math.min(15000, 1000 * Math.pow(1.8, Math.min(reconnectAttempt, 5)));
+        const jitter = Math.floor(Math.random() * 600);
+        reconnectTimer = window.setTimeout(connect, baseDelay + jitter);
       };
 
       ws.onerror = () => {
