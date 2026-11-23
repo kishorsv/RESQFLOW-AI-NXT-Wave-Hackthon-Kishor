@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AdvancedMarker,
   APIProvider,
@@ -10,7 +10,9 @@ import {
   AlertTriangle,
   CloudRain,
   Filter,
+  GitBranch,
   Layers,
+  Map as MapIcon,
   Navigation,
   RefreshCw,
   ShieldAlert,
@@ -18,6 +20,13 @@ import {
   Warehouse as WarehouseIcon,
 } from 'lucide-react';
 import { apiRequest } from '../../lib/api';
+import {
+  computeResourceFlowAnalysis,
+  ResourceFlowInspector,
+  ResourceFlowOverlay,
+  type FlowGraphNode,
+  type GeoProjectionPoint,
+} from './ResourceFlowOverlay';
 import type {
   DataMode,
   Dispatch,
@@ -129,6 +138,75 @@ const RoutePolylinesOverlay: React.FC<{ dispatches: Dispatch[]; visible: boolean
   return null;
 };
 
+// Projects geographic coordinates to live viewport pixel anchors via Google Maps OverlayView
+const MapGeoProjectionBridge: React.FC<{
+  active: boolean;
+  nodes: FlowGraphNode[];
+  onProjectionUpdate: (coords: Map<string, GeoProjectionPoint> | null) => void;
+}> = ({ active, nodes, onProjectionUpdate }) => {
+  const map = useMap();
+  const nodesRef = useRef(nodes);
+  nodesRef.current = nodes;
+
+  useEffect(() => {
+    const g = (window as any).google;
+    if (!active || !map || !g?.maps?.OverlayView) {
+      onProjectionUpdate(null);
+      return;
+    }
+
+    let rafId = 0;
+    const overlay = new g.maps.OverlayView();
+
+    const syncProjection = () => {
+      if (rafId) return;
+      rafId = window.requestAnimationFrame(() => {
+        rafId = 0;
+        const proj = overlay.getProjection?.();
+        if (!proj) return;
+        const next = new Map<string, GeoProjectionPoint>();
+        for (const n of nodesRef.current) {
+          const pt = proj.fromLatLngToContainerPixel(new g.maps.LatLng(n.lat, n.lng));
+          if (pt && Number.isFinite(pt.x) && Number.isFinite(pt.y)) {
+            next.set(n.id, { x: pt.x, y: pt.y });
+          }
+        }
+        onProjectionUpdate(next);
+      });
+    };
+
+    overlay.onAdd = () => {};
+    overlay.draw = syncProjection;
+    overlay.onRemove = () => {};
+    overlay.setMap(map);
+
+    const listeners = [
+      map.addListener('bounds_changed', syncProjection),
+      map.addListener('zoom_changed', syncProjection),
+      map.addListener('idle', syncProjection),
+    ];
+
+    return () => {
+      if (rafId) window.cancelAnimationFrame(rafId);
+      for (const l of listeners) {
+        g.maps.event?.removeListener?.(l);
+      }
+      overlay.setMap(null);
+    };
+  }, [active, map, onProjectionUpdate]);
+
+  // Re-project immediately when the node list changes (e.g., filter change)
+  useEffect(() => {
+    if (!active || !map) return;
+    const g = (window as any).google;
+    if (g?.maps?.event) {
+      g.maps.event.trigger(map, 'bounds_changed');
+    }
+  }, [active, map, nodes]);
+
+  return null;
+};
+
 type SelectedMarker =
   | { kind: 'incident'; item: Incident }
   | { kind: 'warehouse'; item: Warehouse }
@@ -169,9 +247,37 @@ export const EmergencyMapView: React.FC<EmergencyMapViewProps> = ({
   const [dateWindow, setDateWindow] = useState<'all' | '24h' | '7d'>('all');
   const [resourceFilter, setResourceFilter] = useState<string>('all');
 
+  const [mapViewMode, setMapViewMode] = useState<'tactical' | 'resource_flow'>('tactical');
+  const [flowLayoutMode, setFlowLayoutMode] = useState<'geo' | 'topology'>('geo');
+  const [bottlenecksOnly, setBottlenecksOnly] = useState(false);
+  const [selectedFlowNodeId, setSelectedFlowNodeId] = useState<string | null>(null);
+  const [projectedCoords, setProjectedCoords] = useState<Map<string, GeoProjectionPoint> | null>(null);
+  const mapContainerRef = useRef<HTMLDivElement | null>(null);
+  const [mapSize, setMapSize] = useState({ width: 920, height: 540 });
+
   const [selected, setSelected] = useState<SelectedMarker>(null);
   const [weather, setWeather] = useState<WeatherObservation | null>(null);
   const [loadingWeather, setLoadingWeather] = useState(false);
+
+  useEffect(() => {
+    const el = mapContainerRef.current;
+    if (!el) return;
+    const update = () => {
+      const rect = el.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        setMapSize({ width: Math.round(rect.width), height: Math.round(rect.height) });
+      }
+    };
+    update();
+    if (typeof ResizeObserver === 'undefined') return;
+    const obs = new ResizeObserver(update);
+    obs.observe(el);
+    return () => obs.disconnect();
+  }, []);
+
+  const handleProjectionUpdate = useCallback((coords: Map<string, GeoProjectionPoint> | null) => {
+    setProjectedCoords(coords);
+  }, []);
 
   const incidentTypesPresent = useMemo(
     () => Array.from(new Set(incidents.map((i) => i.type))).sort(),
@@ -255,6 +361,23 @@ export const EmergencyMapView: React.FC<EmergencyMapViewProps> = ({
     return { lat: 12.9784, lng: 80.2186 };
   }, [filteredIncidents, validWarehouses]);
 
+  const flowAnalysis = useMemo(
+    () =>
+      computeResourceFlowAnalysis(
+        warehouses,
+        inventory,
+        reliefRequests,
+        dispatches,
+        resourceFilter
+      ),
+    [warehouses, inventory, reliefRequests, dispatches, resourceFilter]
+  );
+
+  const selectedFlowNode = useMemo(
+    () => flowAnalysis.nodes.find((n) => n.id === selectedFlowNodeId) || null,
+    [flowAnalysis.nodes, selectedFlowNodeId]
+  );
+
   const queryWeatherAt = async (lat: number, lng: number, label: string, forceRefresh = false) => {
     if (!isValidCoord(lat, lng)) return;
     setLoadingWeather(true);
@@ -298,9 +421,57 @@ export const EmergencyMapView: React.FC<EmergencyMapViewProps> = ({
             Live Emergency Map &amp; Geospatial Operations
           </h1>
           <p className="text-xs text-slate-500 dark:text-slate-400">
-            Google Maps Platform tactical view · Phase 5 route risk polylines, road hazards, fleet positions &amp; Open-Meteo telemetry
+            {mapViewMode === 'resource_flow'
+              ? 'D3-Force supply chain bottleneck graph · Projected warehouse shortages against active relief requests'
+              : 'Google Maps Platform tactical view · Route risk polylines, road hazards, fleet positions & Open-Meteo telemetry'}
           </p>
         </div>
+
+        {/* View Mode Switcher: Tactical Map vs Resource Flow */}
+        <div className="flex flex-wrap items-center gap-2 text-xs">
+          <div
+            className="inline-flex items-center p-1 rounded-lg bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800"
+            role="tablist"
+            aria-label="Emergency Map View Mode"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={mapViewMode === 'tactical'}
+              onClick={() => setMapViewMode('tactical')}
+              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-md font-medium whitespace-nowrap transition-colors ${
+                mapViewMode === 'tactical'
+                  ? 'bg-white dark:bg-[#5869E8] text-slate-900 dark:text-white shadow-xs'
+                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+              }`}
+            >
+              <MapIcon className="w-3.5 h-3.5" />
+              Tactical Map
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={mapViewMode === 'resource_flow'}
+              onClick={() => setMapViewMode('resource_flow')}
+              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-md font-medium whitespace-nowrap transition-colors tabular-nums ${
+                mapViewMode === 'resource_flow'
+                  ? 'bg-white dark:bg-[#5869E8] text-slate-900 dark:text-white shadow-xs'
+                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+              }`}
+            >
+              <GitBranch className="w-3.5 h-3.5" />
+              Resource Flow
+              {flowAnalysis.metrics.shortageWarehouses > 0 && (
+                <span className="font-mono text-[11px] text-red-600 dark:text-red-300 font-semibold">
+                  ({flowAnalysis.metrics.shortageWarehouses})
+                </span>
+              )}
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {mapViewMode === 'tactical' && (
         <div className="flex flex-wrap items-center gap-2 text-xs">
           {(
             [
@@ -327,7 +498,7 @@ export const EmergencyMapView: React.FC<EmergencyMapViewProps> = ({
             </button>
           ))}
         </div>
-      </div>
+      )}
 
       {/* Phase 3 Geospatial Filter Bar */}
       <div className="rf-card p-3.5 flex flex-wrap items-center gap-2.5 text-xs">
@@ -452,11 +623,14 @@ export const EmergencyMapView: React.FC<EmergencyMapViewProps> = ({
 
       <div className="grid lg:grid-cols-4 gap-5">
         {/* Main Map Canvas */}
-        <div className="lg:col-span-3 rounded-2xl border border-[var(--rf-border-strong)] overflow-hidden bg-[#080D18] min-h-[560px] relative shadow-[var(--rf-shadow-card)]">
+        <div
+          ref={mapContainerRef}
+          className="lg:col-span-3 rounded-2xl border border-[var(--rf-border-strong)] overflow-hidden bg-[#080D18] min-h-[560px] h-[560px] relative shadow-[var(--rf-shadow-card)]"
+        >
           {canRenderGoogleMap ? (
             <APIProvider apiKey={GOOGLE_MAPS_API_KEY}>
               <GoogleMap
-                style={{ width: '100%', height: '540px' }}
+                style={{ width: '100%', height: '560px' }}
                 defaultCenter={defaultCenter}
                 defaultZoom={10}
                 mapId="DEMO_MAP_ID"
@@ -464,8 +638,13 @@ export const EmergencyMapView: React.FC<EmergencyMapViewProps> = ({
                 internalUsageAttributionIds={['gmp_mcp_codeassist_v1_aistudio']}
               >
                 <RoutePolylinesOverlay dispatches={dispatches} visible={layers.routes} />
+                <MapGeoProjectionBridge
+                  active={mapViewMode === 'resource_flow'}
+                  nodes={flowAnalysis.nodes}
+                  onProjectionUpdate={handleProjectionUpdate}
+                />
 
-                {layers.incidents &&
+                {mapViewMode === 'tactical' && layers.incidents &&
                   filteredIncidents.map((inc) => (
                     <AdvancedMarker
                       key={inc.id}
@@ -492,7 +671,8 @@ export const EmergencyMapView: React.FC<EmergencyMapViewProps> = ({
                     </AdvancedMarker>
                   ))}
 
-                {layers.warehouses &&
+                {mapViewMode === 'tactical' &&
+                  layers.warehouses &&
                   validWarehouses.map((wh) => {
                     const meta = warehouseInventoryMeta.get(wh.id);
                     const markerBg =
@@ -517,7 +697,8 @@ export const EmergencyMapView: React.FC<EmergencyMapViewProps> = ({
                     );
                   })}
 
-                {layers.requests &&
+                {mapViewMode === 'tactical' &&
+                  layers.requests &&
                   validRequests.map((req) => (
                     <AdvancedMarker
                       key={req.id}
@@ -531,7 +712,8 @@ export const EmergencyMapView: React.FC<EmergencyMapViewProps> = ({
                     </AdvancedMarker>
                   ))}
 
-                {layers.dispatches &&
+                {mapViewMode === 'tactical' &&
+                  layers.dispatches &&
                   validDispatches.map((dsp) => (
                     <AdvancedMarker
                       key={dsp.id}
@@ -545,7 +727,8 @@ export const EmergencyMapView: React.FC<EmergencyMapViewProps> = ({
                     </AdvancedMarker>
                   ))}
 
-                {layers.vehicles &&
+                {mapViewMode === 'tactical' &&
+                  layers.vehicles &&
                   validVehicles.map((veh) => (
                     <AdvancedMarker
                       key={veh.id}
@@ -688,8 +871,8 @@ export const EmergencyMapView: React.FC<EmergencyMapViewProps> = ({
                 )}
               </GoogleMap>
             </APIProvider>
-          ) : (
-            <div className="h-[540px] flex flex-col items-center justify-center p-8 text-center space-y-3 text-slate-300">
+          ) : mapViewMode === 'tactical' ? (
+            <div className="h-[560px] flex flex-col items-center justify-center p-8 text-center space-y-3 text-slate-300">
               <Layers className="w-10 h-10 text-amber-400" />
               <div className="text-base font-semibold text-white">
                 {mapsQuotaExceeded
@@ -697,14 +880,38 @@ export const EmergencyMapView: React.FC<EmergencyMapViewProps> = ({
                   : 'Google Maps API Key Not Active — Coordinate List Mode'}
               </div>
               <p className="text-xs text-slate-400 max-w-md">
-                Use the right-hand Tactical Inspector to review filtered coordinates, live Open-Meteo weather telemetry, and route status.
+                Use the right-hand Tactical Inspector to review filtered coordinates, live Open-Meteo weather telemetry, or switch to Resource Flow to inspect supply bottlenecks.
               </p>
             </div>
+          ) : null}
+
+          {mapViewMode === 'resource_flow' && (
+            <ResourceFlowOverlay
+              analysis={flowAnalysis}
+              projectedCoords={canRenderGoogleMap ? projectedCoords : null}
+              width={mapSize.width}
+              height={mapSize.height}
+              hasBaseMap={canRenderGoogleMap}
+              selectedNodeId={selectedFlowNodeId}
+              onSelectNode={(node) => setSelectedFlowNodeId(node ? node.id : null)}
+              bottlenecksOnly={bottlenecksOnly}
+              onToggleBottlenecksOnly={() => setBottlenecksOnly((prev) => !prev)}
+              layoutMode={flowLayoutMode}
+              onChangeLayoutMode={setFlowLayoutMode}
+            />
           )}
         </div>
 
         {/* Right Side Inspector & Weather Telemetry */}
         <div className="space-y-4">
+          {mapViewMode === 'resource_flow' && (
+            <ResourceFlowInspector
+              analysis={flowAnalysis}
+              selectedNode={selectedFlowNode}
+              onSelectNodeId={setSelectedFlowNodeId}
+              onNavigate={onNavigate}
+            />
+          )}
           <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/80 p-4 space-y-3">
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2 text-sm font-semibold text-slate-900 dark:text-white">
