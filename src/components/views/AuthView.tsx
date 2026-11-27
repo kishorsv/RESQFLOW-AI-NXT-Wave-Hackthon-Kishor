@@ -25,7 +25,6 @@ import {
 } from '../../lib/firebase';
 import {
   buildLoginUrl,
-  buildSignupUrl,
   navigateTo,
   sanitizeReturnPath,
   type AppRouteKind,
@@ -40,7 +39,7 @@ export interface SessionTimingMeta {
 }
 
 interface AuthViewProps {
-  mode: Extract<AppRouteKind, 'login' | 'signup' | 'forgot-password' | 'reset-password' | 'auth-callback'>;
+  mode: Extract<AppRouteKind, 'login' | 'forgot-password' | 'reset-password' | 'auth-callback'>;
   nextPath: string | null;
   resetToken: string | null;
   sessionNotice: string | null;
@@ -56,12 +55,6 @@ interface AuthViewProps {
   ) => void;
 }
 
-const SIGNUP_ROLE_OPTIONS: { value: UserRole; label: string; desc: string }[] = [
-  { value: 'field_responder', label: 'Field Responder', desc: 'Incident reporting, alerts & field dispatch updates' },
-  { value: 'analyst', label: 'Risk & Ops Analyst', desc: 'Risk assessment, forecasting & coordination intelligence' },
-  { value: 'citizen_reporter', label: 'Community Reporter', desc: 'Emergency incident & relief request reporting' },
-];
-
 export const AuthView: React.FC<AuthViewProps> = ({
   mode,
   nextPath,
@@ -76,11 +69,9 @@ export const AuthView: React.FC<AuthViewProps> = ({
   const destination = useMemo(() => sanitizeReturnPath(nextPath, '/dashboard'), [nextPath]);
   const embeddedInIframe = useMemo(() => isRunningInIframe(), []);
 
-  const [name, setName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
-  const [signupRole, setSignupRole] = useState<UserRole>('field_responder');
   const [manualResetToken, setManualResetToken] = useState(resetToken || '');
   const [showPassword, setShowPassword] = useState(false);
 
@@ -184,63 +175,7 @@ export const AuthView: React.FC<AuthViewProps> = ({
     }
   };
 
-  const handleSignupSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setError(null);
-    setSuccessMessage(null);
-    onClearSessionNotice();
-    onClearExternalError?.();
 
-    if (name.trim().length < 2) {
-      setError('Please enter your full name (at least 2 characters).');
-      return;
-    }
-    if (!email.trim()) {
-      setError('Please enter a valid email address.');
-      return;
-    }
-    if (!allPasswordChecksPass) {
-      setError('Please meet all password strength requirements before continuing.');
-      return;
-    }
-    if (password !== confirmPassword) {
-      setError('Passwords do not match.');
-      return;
-    }
-
-    setSubmitting(true);
-    setStatusMessage('Creating your account...');
-    try {
-      const res = await apiRequest<{
-        authenticated: boolean;
-        user: AuthUserProfile;
-        sessionToken?: string;
-        sessionExpiresAt?: string;
-        sessionDurationMs?: number;
-        serverNow?: string;
-      }>('/auth/signup', {
-        method: 'POST',
-        body: {
-          name: name.trim(),
-          email: email.trim(),
-          password,
-          role: signupRole,
-        },
-      });
-      setStatusMessage('Preparing your command center...');
-      setSessionToken(res.sessionToken || null);
-      onAuthenticated(res.user, res.sessionToken || null, destination, {
-        sessionExpiresAt: res.sessionExpiresAt,
-        sessionDurationMs: res.sessionDurationMs,
-        serverNow: res.serverNow,
-      });
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Account registration failed. Please try again.');
-      setStatusMessage(null);
-    } finally {
-      setSubmitting(false);
-    }
-  };
 
   const handleForgotSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -356,7 +291,6 @@ export const AuthView: React.FC<AuthViewProps> = ({
             </div>
             <h1 className="font-[var(--font-display)] text-2xl sm:text-[26px] font-bold tracking-tight text-[#F7F9FF]">
               {mode === 'login' && 'Sign in to RESQFLOW AI'}
-              {mode === 'signup' && 'Create your responder account'}
               {mode === 'forgot-password' && 'Reset your password'}
               {mode === 'reset-password' && 'Set a new password'}
               {mode === 'auth-callback' && 'Authentication callback'}
@@ -364,8 +298,6 @@ export const AuthView: React.FC<AuthViewProps> = ({
             <p className="text-sm text-[#A0AEC0] leading-relaxed">
               {mode === 'login' &&
                 'Authenticate to access live emergency operations, inventory intelligence, and AI coordination.'}
-              {mode === 'signup' &&
-                'Register with email and password or continue with Google to enter the command network.'}
               {mode === 'forgot-password' &&
                 'Enter your registered email address to request a single-use password reset token.'}
               {mode === 'reset-password' &&
@@ -411,7 +343,7 @@ export const AuthView: React.FC<AuthViewProps> = ({
           )}
 
           {/* Safe Pre-Initialization Firebase Config Diagnostics (never exposes full API keys) */}
-          {!firebaseConfigReady && (mode === 'login' || mode === 'signup' || mode === 'auth-callback') && (
+          {!firebaseConfigReady && (mode === 'login' || mode === 'auth-callback') && (
             <div
               role="alert"
               className="p-3.5 rounded-xl border border-[#FFB547]/40 bg-[#FFB547]/10 text-xs text-[#FFD084] space-y-2 leading-relaxed"
@@ -452,7 +384,7 @@ export const AuthView: React.FC<AuthViewProps> = ({
                 <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-[#FF5C70]" />
                 <span>{activeError}</span>
               </div>
-              {(mode === 'login' || mode === 'signup') &&
+              {mode === 'login' &&
                 !embeddedInIframe &&
                 firebaseConfigReady &&
                 (error ? true : externalErrorRetryable) && (
@@ -512,7 +444,7 @@ export const AuthView: React.FC<AuthViewProps> = ({
           )}
 
           {/* Google Redirect Sign-In Button for Login & Signup */}
-          {(mode === 'login' || mode === 'signup') && (
+          {mode === 'login' && (
             <div className="space-y-4">
               <button
                 type="button"
@@ -548,9 +480,7 @@ export const AuthView: React.FC<AuthViewProps> = ({
                     ? 'Google Sign-In Unavailable (Check Firebase Config)'
                     : googleLoading
                       ? 'Redirecting to Google...'
-                      : mode === 'signup'
-                        ? 'Continue with Google'
-                        : 'Sign in with Google'}
+                      : 'Sign in with Google'}
                 </span>
               </button>
 
@@ -640,143 +570,7 @@ export const AuthView: React.FC<AuthViewProps> = ({
             </form>
           )}
 
-          {/* SIGNUP FORM */}
-          {mode === 'signup' && (
-            <form onSubmit={handleSignupSubmit} className="space-y-4" noValidate>
-              <div className="space-y-1.5">
-                <label htmlFor="auth-signup-name" className="block text-xs font-medium text-[#CBD5E1]">
-                  Full name
-                </label>
-                <div className="relative">
-                  <UserIcon className="w-4 h-4 text-[#64748B] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                  <input
-                    id="auth-signup-name"
-                    type="text"
-                    autoComplete="name"
-                    required
-                    value={name}
-                    onChange={(e) => setName(e.target.value)}
-                    placeholder="Alex Rivera"
-                    className="w-full h-11 pl-10 pr-3.5 rounded-[10px] border border-white/15 bg-[#111A2A] text-sm text-[#F7F9FF] placeholder:text-[#64748B] focus:border-[#7185FF] focus:outline-none transition-colors"
-                  />
-                </div>
-              </div>
 
-              <div className="space-y-1.5">
-                <label htmlFor="auth-signup-email" className="block text-xs font-medium text-[#CBD5E1]">
-                  Work or agency email
-                </label>
-                <div className="relative">
-                  <Mail className="w-4 h-4 text-[#64748B] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                  <input
-                    id="auth-signup-email"
-                    type="email"
-                    autoComplete="email"
-                    required
-                    value={email}
-                    onChange={(e) => setEmail(e.target.value)}
-                    placeholder="alex@relief-ops.org"
-                    className="w-full h-11 pl-10 pr-3.5 rounded-[10px] border border-white/15 bg-[#111A2A] text-sm text-[#F7F9FF] placeholder:text-[#64748B] focus:border-[#7185FF] focus:outline-none transition-colors"
-                  />
-                </div>
-              </div>
-
-              <div className="space-y-1.5">
-                <label htmlFor="auth-signup-role" className="block text-xs font-medium text-[#CBD5E1]">
-                  Responder role
-                </label>
-                <select
-                  id="auth-signup-role"
-                  value={signupRole}
-                  onChange={(e) => setSignupRole(e.target.value as UserRole)}
-                  className="w-full h-11 px-3.5 rounded-[10px] border border-white/15 bg-[#111A2A] text-sm text-[#F7F9FF] focus:border-[#7185FF] focus:outline-none transition-colors"
-                >
-                  {SIGNUP_ROLE_OPTIONS.map((opt) => (
-                    <option key={opt.value} value={opt.value}>
-                      {opt.label} — {opt.desc}
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              <div className="space-y-1.5">
-                <label htmlFor="auth-signup-password" className="block text-xs font-medium text-[#CBD5E1]">
-                  Password
-                </label>
-                <div className="relative">
-                  <Lock className="w-4 h-4 text-[#64748B] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                  <input
-                    id="auth-signup-password"
-                    type={showPassword ? 'text' : 'password'}
-                    autoComplete="new-password"
-                    required
-                    value={password}
-                    onChange={(e) => setPassword(e.target.value)}
-                    placeholder="Create a strong password"
-                    className="w-full h-11 pl-10 pr-10 rounded-[10px] border border-white/15 bg-[#111A2A] text-sm text-[#F7F9FF] placeholder:text-[#64748B] focus:border-[#7185FF] focus:outline-none transition-colors"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setShowPassword((s) => !s)}
-                    className="absolute right-3 top-1/2 -translate-y-1/2 text-[#64748B] hover:text-[#CBD5E1]"
-                    aria-label={showPassword ? 'Hide password' : 'Show password'}
-                  >
-                    {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                  </button>
-                </div>
-                <div className="grid grid-cols-2 gap-1.5 pt-1">
-                  {passwordChecks.map((check) => (
-                    <div
-                      key={check.label}
-                      className={`text-[11px] flex items-center gap-1.5 ${
-                        check.ok ? 'text-[#35D6A0]' : 'text-[#64748B]'
-                      }`}
-                    >
-                      <Check className={`w-3 h-3 ${check.ok ? 'opacity-100' : 'opacity-40'}`} />
-                      <span>{check.label}</span>
-                    </div>
-                  ))}
-                </div>
-              </div>
-
-              <div className="space-y-1.5">
-                <label htmlFor="auth-signup-confirm" className="block text-xs font-medium text-[#CBD5E1]">
-                  Confirm password
-                </label>
-                <div className="relative">
-                  <Lock className="w-4 h-4 text-[#64748B] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                  <input
-                    id="auth-signup-confirm"
-                    type={showPassword ? 'text' : 'password'}
-                    autoComplete="new-password"
-                    required
-                    value={confirmPassword}
-                    onChange={(e) => setConfirmPassword(e.target.value)}
-                    placeholder="Re-enter your password"
-                    className="w-full h-11 pl-10 pr-3.5 rounded-[10px] border border-white/15 bg-[#111A2A] text-sm text-[#F7F9FF] placeholder:text-[#64748B] focus:border-[#7185FF] focus:outline-none transition-colors"
-                  />
-                </div>
-              </div>
-
-              <button
-                type="submit"
-                disabled={busy}
-                className="w-full h-11 rounded-[10px] bg-[#7185FF] hover:bg-[#8294FF] disabled:opacity-60 text-white text-sm font-semibold inline-flex items-center justify-center gap-2 shadow-[0_0_24px_rgba(113,133,255,0.28)] transition-all"
-              >
-                {submitting ? (
-                  <>
-                    <Loader2 className="w-4 h-4 animate-spin" />
-                    <span>Creating account...</span>
-                  </>
-                ) : (
-                  <>
-                    <span>Create Account</span>
-                    <ArrowRight className="w-4 h-4" />
-                  </>
-                )}
-              </button>
-            </form>
-          )}
 
           {/* FORGOT PASSWORD FORM */}
           {mode === 'forgot-password' && (
@@ -907,45 +701,18 @@ export const AuthView: React.FC<AuthViewProps> = ({
             </form>
           )}
 
-          {/* Footer Navigation Switcher */}
-          <div className="pt-4 border-t border-white/10 text-center text-xs text-[#A0AEC0]">
-            {mode === 'login' && (
-              <>
-                New to RESQFLOW AI?{' '}
-                <button
-                  type="button"
-                  onClick={() => navigateTo(buildSignupUrl(nextPath))}
-                  className="font-semibold text-[#7185FF] hover:text-[#98A7FF] transition-colors"
-                >
-                  Create an account
-                </button>
-              </>
-            )}
-            {mode === 'signup' && (
-              <>
-                Already have an account?{' '}
-                <button
-                  type="button"
-                  onClick={() => navigateTo(buildLoginUrl(nextPath))}
-                  className="font-semibold text-[#7185FF] hover:text-[#98A7FF] transition-colors"
-                >
-                  Sign in
-                </button>
-              </>
-            )}
-            {(mode === 'forgot-password' || mode === 'reset-password') && (
-              <>
-                Remembered your password?{' '}
-                <button
-                  type="button"
-                  onClick={() => navigateTo(buildLoginUrl(nextPath))}
-                  className="font-semibold text-[#7185FF] hover:text-[#98A7FF] transition-colors"
-                >
-                  Back to sign in
-                </button>
-              </>
-            )}
-          </div>
+          {(mode === 'forgot-password' || mode === 'reset-password') && (
+            <div className="pt-4 border-t border-white/10 text-center text-xs text-[#A0AEC0]">
+              Remembered your password?{' '}
+              <button
+                type="button"
+                onClick={() => navigateTo(buildLoginUrl(nextPath))}
+                className="font-semibold text-[#7185FF] hover:text-[#98A7FF] transition-colors"
+              >
+                Back to sign in
+              </button>
+            </div>
+          )}
         </div>
       </main>
     </div>

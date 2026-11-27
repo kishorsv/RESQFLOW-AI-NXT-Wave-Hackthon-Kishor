@@ -1,7 +1,6 @@
 export type AppRouteKind =
   | 'landing'
   | 'login'
-  | 'signup'
   | 'forgot-password'
   | 'reset-password'
   | 'auth-callback'
@@ -41,8 +40,6 @@ export const VALID_DASHBOARD_VIEWS = new Set<string>([
 
 const AUTH_PATHS = new Set([
   '/login',
-  '/signup',
-  '/register',
   '/forgot-password',
   '/reset-password',
   '/auth/callback',
@@ -50,7 +47,7 @@ const AUTH_PATHS = new Set([
 
 /**
  * Validates and normalizes a return-to path to prevent open redirects,
- * nonexistent routes, and login/signup redirect loops.
+ * nonexistent routes, and login redirect loops.
  */
 export function sanitizeReturnPath(raw: string | null | undefined, fallback = '/dashboard'): string {
   if (!raw || typeof raw !== 'string') return fallback;
@@ -107,12 +104,6 @@ export function buildLoginUrl(nextPath?: string | null): string {
   return `/login?next=${encodeURIComponent(safeNext)}`;
 }
 
-export function buildSignupUrl(nextPath?: string | null): string {
-  if (!nextPath) return '/signup';
-  const safeNext = sanitizeReturnPath(nextPath, '/dashboard');
-  return `/signup?next=${encodeURIComponent(safeNext)}`;
-}
-
 export function parseAppRoute(
   pathname = typeof window !== 'undefined' ? window.location.pathname : '/',
   search = typeof window !== 'undefined' ? window.location.search : '',
@@ -126,9 +117,6 @@ export function parseAppRoute(
 
   if (cleanPath === '/login') {
     return { kind: 'login', view: 'overview', next, resetToken: null, rawPath: cleanPath };
-  }
-  if (cleanPath === '/signup' || cleanPath === '/register') {
-    return { kind: 'signup', view: 'overview', next, resetToken: null, rawPath: '/signup' };
   }
   if (cleanPath === '/forgot-password') {
     return { kind: 'forgot-password', view: 'overview', next, resetToken: null, rawPath: cleanPath };

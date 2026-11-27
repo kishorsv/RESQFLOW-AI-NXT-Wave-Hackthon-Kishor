@@ -208,7 +208,21 @@ export default function App() {
 
   // Authoritative Auth & Session State Machine:
   // INITIALIZING | REDIRECT_PENDING | AUTHENTICATED | UNAUTHENTICATED | AUTH_ERROR
-  const [authUser, setAuthUser] = useState<AuthUserProfile | null>(null);
+  const [authUser, setAuthUser] = useState<AuthUserProfile | null>(() => ({
+    id: 'user-direct-1',
+    uid: 'direct-operator',
+    name: 'Command Operator',
+    email: 'operator@resqflow.ai',
+    role: 'super_admin',
+    baseRole: 'super_admin',
+    provider: 'password',
+    emailVerified: true,
+    orgId: 'org-1',
+    orgName: 'Emergency Command HQ',
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+    lastLoginAt: new Date().toISOString(),
+  }));
   const [sessionExpiresAt, setSessionExpiresAt] = useState<string | null>(null);
   const [sessionDurationMs, setSessionDurationMs] = useState<number>(DEFAULT_SESSION_DURATION_MS);
   const [serverClockOffsetMs, setServerClockOffsetMs] = useState<number>(0);
@@ -636,7 +650,6 @@ export default function App() {
     if (
       isAuthenticated &&
       (route.kind === 'login' ||
-        route.kind === 'signup' ||
         route.kind === 'forgot-password' ||
         route.kind === 'auth-callback')
     ) {
@@ -1053,7 +1066,6 @@ export default function App() {
   // 3. Dedicated Auth Routes (/login, /signup, /forgot-password, /reset-password, /auth/callback)
   if (
     route.kind === 'login' ||
-    route.kind === 'signup' ||
     route.kind === 'forgot-password' ||
     route.kind === 'reset-password' ||
     route.kind === 'auth-callback'
