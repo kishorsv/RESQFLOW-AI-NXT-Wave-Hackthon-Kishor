@@ -87,13 +87,10 @@ export function attachActor(req: AuthedRequest, _res: Response, next: NextFuncti
 
 export function requireAuth(req: AuthedRequest, res: Response, next: NextFunction) {
   if (!req.actor) {
-    req.actor = {
-      uid: 'direct-operator',
-      name: 'Command Operator',
-      email: 'operator@resqflow.ai',
-      role: 'super_admin',
-      orgId: 'org-1',
-    };
+    return res.status(401).json({
+      error: 'Authentication required.',
+      code: 'AUTH_REQUIRED',
+    });
   }
   return next();
 }
@@ -101,13 +98,10 @@ export function requireAuth(req: AuthedRequest, res: Response, next: NextFunctio
 export function requirePermission(permission: keyof typeof PERMISSIONS) {
   return (req: AuthedRequest, res: Response, next: NextFunction) => {
     if (!req.actor) {
-      req.actor = {
-        uid: 'direct-operator',
-        name: 'Command Operator',
-        email: 'operator@resqflow.ai',
-        role: 'super_admin',
-        orgId: 'org-1',
-      };
+      return res.status(401).json({
+        error: 'Authentication required.',
+        code: 'AUTH_REQUIRED',
+      });
     }
     const actor = req.actor;
     const allowed = PERMISSIONS[permission] || [];
